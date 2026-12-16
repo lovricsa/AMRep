@@ -6,7 +6,7 @@ library(gridExtra) # to merge plots in a grid
 library(tibble)
 library(dplyr)
 library(readr) # to read files into tibble
-library(cinf) # to read sd files
+# library(cinf) # to read sd files
 # library(TopKLists) # for rank aggregations
 # library(RCSM) # for GSEA1Scores
 

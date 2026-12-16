@@ -1,56 +1,39 @@
-# data should be downloaded seperately
-Data/CLUE/
-Data/CLUE_calculated/
-Data/RepurposingHub/
-Figures/
-Results/
+# ---------------------------------------------------------------------------
+# Data: symlinks to a local machine, large .rds intermediates, and third-party
+# downloads. None of this belongs in git. Data/readme.txt documents where it
+# comes from and is tracked.
+# ---------------------------------------------------------------------------
+Data/*
+!Data/readme.txt
 
-# History files
-.Rhistory
-.Rapp.history
+# Generated output. Keep the folders, not their contents.
+Figures/*
+!Figures/.gitkeep
+Results/*
+!Results/.gitkeep
 
-# Session Data files
-.RData
-.RDataTmp
+# renv: the lockfile IS tracked, the library is not
+renv/library/
+renv/local/
+renv/staging/
 
-# User-specific files
-.Ruserdata
-
-# Example code in package build process
-*-Ex.R
-
-# Output files from R CMD build
-/*.tar.gz
-
-# Output files from R CMD check
-/*.Rcheck/
-
-# RStudio files
+# RStudio and R session state
 .Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*.Rproj.user
 
-# produced vignettes
-vignettes/*.html
-vignettes/*.pdf
+# Machine-local configuration
+Rscripts/config_local.R
 
-# OAuth2 token, see https://github.com/hadley/httr/releases/tag/v0.3
-.httr-oauth
+# Editors and OS
+.DS_Store
+*~
+.vscode/
 
-# knitr and R markdown default cache directories
-*_cache/
-/cache/
-
-# Temporary files created by R markdown
-*.utf8.md
-*.knit.md
-
-# R Environment Variables
+# NEVER commit credentials.
 .Renviron
-
-# pkgdown site
-docs/
-
-# translation temp files
-po/*~
-
-# RStudio Connect folder
-rsconnect/
+.env
+*apikey*
+*_secret*
