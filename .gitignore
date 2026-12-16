@@ -11,6 +11,8 @@ Figures/*
 !Figures/.gitkeep
 Results/*
 !Results/.gitkeep
+!Results/*.csv
+!Results/*.csv
 
 # renv: the lockfile IS tracked, the library is not
 renv/library/

@@ -1,0 +1,5 @@
+"step","compounds","note"
+"Drug Repurposing Hub compounds",6798,""
+"with both MoA and target annotated",4284,""
+"sharing >= 1 annotation with another",3366,""
+"also present among the selected CMap compounds",795,"benchmark set used for the ROC curves"
