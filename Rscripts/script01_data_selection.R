@@ -1,237 +1,261 @@
-# 2022.06.12. Anna Lovrics
-# filter drugs obtained from the CLUE database
+# ---------------------------------------------------------------------------
+# script01_data_selection.R
+#
+# Select the LINCS/CMap Level 5 signatures used throughout the study.
+#
+# Reads  : Data/CLUE/siginfo_beta.txt, Data/CLUE/compoundinfo_beta.txt
+# Writes : Data/CLUE_calculated/merged_instances.rds
+#          Data/CLUE_calculated/reduced_instances.rds
+#          Data/CLUE_calculated/reduced_canonical_smiles.smiles
+#          Data/CLUE_calculated/reduced_canonical_smiles_oeinput.smi
+#          Data/CLUE_calculated/AMdrugs_reduced.smiles
+#          Results/table_selection_counts.csv
+#          Results/table_signatures_per_cell_line.csv
+#          Results/table_ambiguous_structures.csv
+#
+# Needs ~8 GB of RAM (siginfo_beta.txt is 1.2 M rows). Does NOT need the .gctx.
+#
+# Expected result: 41,150 signatures of 1,808 compounds.
+# ---------------------------------------------------------------------------
 
-library(ggplot2) # for nice plots
-library(gridExtra) # to merge plots in a grid
-library(tibble) # simple data frames
-library(dplyr) # grammar of data manipulation
-library(here) # to handle file paths
+library(tibble)
+library(dplyr)
 
-# folders
-data_phase <-  file.path("Data", "CLUE")
-data_calc <- file.path("Data","CLUE_calculated")
-if (!file.exists(here(data_calc))) dir.create(here(data_calc))
-figfolder <- "Figures"
+source(here::here("Rscripts", "config.R"))
+source(here::here("Rscripts", "utils.R"))
 
-# utility functions
-source(here('Rscripts', 'utils.R'))
+## ---------------------------------------------------------------------------
+## 1. Read the raw annotation
+## ---------------------------------------------------------------------------
 
-#########################################
-#           read in data files               #
-#########################################
-# read in signature info
-siginfo_file <- here(data_phase, "siginfo_beta.txt")
-siginfo_phase2 <- read.table(siginfo_file, sep="\t", header=T, quote = "") # 1202656*35
-print(dim(siginfo_phase2))
+message("[1/7] reading signature annotation")
+siginfo_file   <- file.path(DATA_CLUE, "siginfo_beta.txt")
+siginfo_phase2 <- read.table(siginfo_file, sep = "\t", header = TRUE, quote = "")
+message(sprintf("  %s signatures x %d columns",
+                format(nrow(siginfo_phase2), big.mark = ","),
+                ncol(siginfo_phase2)))
 
-# read in structure file and for each drug, select the smiles
-# with most information
-pertinfo_file <- file.path(data_phase, "compoundinfo_beta.txt")
-pertinfo_phase2 <- read.table(pertinfo_file, sep="\t", header=T, quote = "",
-                              comment.char="")
-# for each of these compounds, decide which BRD-ID to use for 
-# structure determination
-pertinfo_phase2_filtered <- retain_best_BRDIDs(pertinfo_phase2,
-                                            common_name="cmap_name",
-                                            important_columns=c("pert_id", "cmap_name"),
-                                            dupl_folder=getwd(),
-                                            additional_ordering=NULL,
-                                            writeDuplicates=FALSE)
+message("[2/7] reading compound annotation")
+pertinfo_file   <- file.path(DATA_CLUE, "compoundinfo_beta.txt")
+pertinfo_phase2 <- read.table(pertinfo_file, sep = "\t", header = TRUE,
+                              quote = "", comment.char = "")
 
-# add a new column "drug_name" which combines cmap_name and compound_aliases
-# and does not contain capitals or special characters
-pertinfo_phase2_filtered$drug_name_orig <- ifelse(
-  nchar(pertinfo_phase2_filtered$compound_aliases) > 0 &
-    pertinfo_phase2_filtered$compound_aliases != "\"\"",
-  pertinfo_phase2_filtered$compound_aliases, pertinfo_phase2_filtered$cmap_name)
-pertinfo_phase2_filtered$drug_name_small <- sapply(pertinfo_phase2_filtered$drug_name, drug2lower)
-# note - in some cases, compounds with different cmap_name have the same compound_aliases
-# name and hence will be duplicates for drug_name
-#.########################################### #
-# add structure information to signature information
-# IMPORTANT - merge by "cmap_name" only (the pert_id may become different, because
-# of different batches of the same compound)
-siginfo_merged <- left_join(siginfo_phase2,
-                        pertinfo_phase2_filtered, 
-                        by=c("cmap_name"))
-# rename appropriate columns
-colnames(siginfo_merged)[
-  colnames(siginfo_merged) == "pert_id.x"] <- "pert_id"
-colnames(siginfo_merged)[
-  colnames(siginfo_merged) == "pert_id.y"] <- "pert_id.structure"
+# One compound can appear under several BRD ids with different amounts of
+# structural annotation. Keep the best-annotated id per compound: the fifth
+# character of the BRD id encodes K (known), A (ambiguous), U (unknown),
+# M (mixture), and retain_best_BRDIDs() prefers them in that order.
+pertinfo_filtered <- retain_best_BRDIDs(
+  pertinfo_phase2,
+  common_name         = "cmap_name",
+  important_columns   = c("pert_id", "cmap_name"),
+  dupl_folder         = tempdir(),
+  additional_ordering = NULL,
+  writeDuplicates     = FALSE)
 
-# print number of instances and drugs
-print("number of instances:")
-print(nrow(siginfo_merged))
-print("number of drugs:")
-print(length(unique(siginfo_merged$drug_name_orig)))
-# [1] "number of instances:"
-# [1] 1202656
-# [1] "number of drugs:"
-# [1] 33552
+# A stable name used to join across every later script: the compound alias
+# where one exists, otherwise the CMap name, lowercased and stripped of
+# punctuation.
+has_alias <- nchar(pertinfo_filtered$compound_aliases) > 0 &
+             pertinfo_filtered$compound_aliases != "\"\""
+pertinfo_filtered$drug_name_orig <- ifelse(has_alias,
+                                           pertinfo_filtered$compound_aliases,
+                                           pertinfo_filtered$cmap_name)
+# NOTE: the original line read `pertinfo_phase2_filtered$drug_name`, which
+# worked only through partial matching of `drug_name_orig`. Spelled out here.
+pertinfo_filtered$drug_name_small <- vapply(pertinfo_filtered$drug_name_orig,
+                                            drug2lower, character(1),
+                                            USE.NAMES = FALSE)
 
+# Join on cmap_name only: pert_id differs between batches of one compound.
+siginfo_merged <- left_join(siginfo_phase2, pertinfo_filtered, by = "cmap_name")
+names(siginfo_merged)[names(siginfo_merged) == "pert_id.x"] <- "pert_id"
+names(siginfo_merged)[names(siginfo_merged) == "pert_id.y"] <- "pert_id.structure"
 
-# save for later use
-merged_file <- here(data_calc, "merged_instances.rds")
-saveRDS(siginfo_merged, file=merged_file)
-###################################
+n_sig_all  <- nrow(siginfo_merged)
+n_drug_all <- n_distinct(siginfo_merged$drug_name_orig)
+message(sprintf("  %s signatures of %s compounds",
+                format(n_sig_all,  big.mark = ","),
+                format(n_drug_all, big.mark = ",")))
 
-# finally keep signatures with good quality and high enough tas score & measured in a core cell line
-tasthr_str <- '0.2'
-tasthr <- as.numeric(tasthr_str)
-tasthr_name <- gsub(".", "", tasthr_str, fixed=T)
-core_cells <- c('A375', 'A549', 'HA1E', 'HCC515', 'HT29', 'HEPG2',
-                'MCF7', 'PC3', 'VCAP')
-# keep a signature only if 
-# 1) tas >= 0.2
-# 2) high quality
-# 3) measured in a core cell line
-siginfo_reduced <- siginfo_merged[which(siginfo_merged$tas>=tasthr &
-                                      siginfo_merged$is_hiq>=1 &
-                                      siginfo_merged$cell_iname %in% core_cells),]
+saveRDS(siginfo_merged, file = file.path(DATA_CALC, "merged_instances.rds"))
 
-# remove compounds with unknown structures
-ui <- which(siginfo_reduced$canonical_smiles 
-              %in% c("restricted", "", "\"\""))
-siginfo_reduced <- siginfo_reduced[-ui,]
+## ---------------------------------------------------------------------------
+## 2. Apply the selection filters (Materials and Methods 3.2)
+## ---------------------------------------------------------------------------
+## Applied one at a time so that the count after each step is recorded. The
+## conditions are combined with AND, so the order does not change the final
+## set - only the intermediate counts.
 
-# print number of retained instances and drugs
-print("number of instances:")
-print(nrow(siginfo_reduced))
-print("number of drugs:")
-print(length(unique(siginfo_reduced$drug_name_orig)))
-# check for canononical smiles as well - there is a bit of discrepancy -> check
-print("number of canonical smiles")
-print(length(unique(siginfo_reduced$canonical_smiles)))
+message("[3/7] applying selection filters")
 
-# NEW IN 2023 January - keep drugs with at least 5 instances
-# count the number of occurrences
-num_occurences <- unlist(sort(table(siginfo_reduced$drug_name_orig)))
-keep_drugs <- names(num_occurences)[which(num_occurences >=5 )]
-siginfo_reduced <- siginfo_reduced[siginfo_reduced$drug_name_orig %in% keep_drugs,]
+counts <- list(data.frame(step = "all Level 5 signatures",
+                          signatures = n_sig_all, compounds = n_drug_all,
+                          structures = NA_integer_))
 
+tally <- function(df, label) {
+  counts[[length(counts) + 1L]] <<- data.frame(
+    step       = label,
+    signatures = nrow(df),
+    compounds  = n_distinct(df$drug_name_orig),
+    structures = n_distinct(df$canonical_smiles))
+  message(sprintf("  %-44s %9s sigs %6s cmpds", label,
+                  format(nrow(df), big.mark = ","),
+                  format(n_distinct(df$drug_name_orig), big.mark = ",")))
+  df
+}
 
-# print number of retained instances and drugs
-print("number of instances:")
-print(nrow(siginfo_reduced))
-print("number of drugs:")
-print(length(unique(siginfo_reduced$drug_name_orig)))
-# check for canononical smiles as well - there is a bit of discrepancy -> check
-print("number of canonical smiles")
-print(length(unique(siginfo_reduced$canonical_smiles)))
+siginfo_reduced <- siginfo_merged[siginfo_merged$cell_iname %in% CORE_CELLS, ]
+siginfo_reduced <- tally(siginfo_reduced, "measured in a core cell line")
 
-############
-# find signatures where drug_name is the same but canonical smiles differ
+siginfo_reduced <- siginfo_reduced[siginfo_reduced$is_hiq >= 1, ]
+siginfo_reduced <- tally(siginfo_reduced, "high technical and functional quality")
+
+# NOTE: this is >=, matching the original code and the Introduction. Section
+# 3.2 of the manuscript writes "tas>0.2" and should be corrected to tas >= 0.2.
+siginfo_reduced <- siginfo_reduced[siginfo_reduced$tas >= TAS_THRESHOLD, ]
+siginfo_reduced <- tally(siginfo_reduced,
+                         sprintf("transcriptional activity (tas >= %.1f)", TAS_THRESHOLD))
+
+# Compounds with unknown or restricted structures.
+# GUARD: in R, df[-integer(0), ] returns NO rows. The original `[-ui, ]` was
+# safe only because some SMILES really are "restricted".
+ui <- which(siginfo_reduced$canonical_smiles %in% c("restricted", "", "\"\"") |
+            is.na(siginfo_reduced$canonical_smiles))
+if (length(ui) > 0) siginfo_reduced <- siginfo_reduced[-ui, ]
+siginfo_reduced <- tally(siginfo_reduced, "known chemical structure")
+
+# Compounds with fewer than MIN_SIGS_PER_DRUG signatures.
+num_occurrences <- table(siginfo_reduced$drug_name_orig)
+keep_drugs <- names(num_occurrences)[num_occurrences >= MIN_SIGS_PER_DRUG]
+siginfo_reduced <- siginfo_reduced[siginfo_reduced$drug_name_orig %in% keep_drugs, ]
+siginfo_reduced <- tally(siginfo_reduced,
+                         sprintf("compound has >= %d signatures", MIN_SIGS_PER_DRUG))
+
+selection_counts <- do.call(rbind, counts)
+
+## ---------------------------------------------------------------------------
+## 3. Compounds whose name maps to more than one structure
+## ---------------------------------------------------------------------------
+## Stereoisomers and salt forms: one drug_name_orig, several canonical SMILES.
+
+message("[4/7] checking name-to-structure consistency")
+
 tmp_can <- siginfo_reduced
-tmp_can <- tmp_can[-which(duplicated(tmp_can$canonical_smiles)),]
-ddif <- which(duplicated(tmp_can$drug_name_orig))
-name_comp <- c()
-for (ddi in ddif){
-  dname <- tmp_can$drug_name_orig[ddi]
-  if (!dname %in% name_comp) name_comp <- c(name_comp, dname)
-  ddii <- which(tmp_can$drug_name_orig == dname)
-  # print(dname)
-  # print(tmp_can[ddii, c("cmap_name", "canonical_smiles", "pert_id.structure",
-  #                       "compound_aliases", "drug_name_orig")])
-  # print("############")
-}
-# print the compounds with stereoisomers
-print(name_comp)
-print("percentage of stereoisomers:")
-print(100*length(name_comp)/length(unique(siginfo_reduced$drug_name_orig)))
+dup_smiles <- which(duplicated(tmp_can$canonical_smiles))
+if (length(dup_smiles) > 0) tmp_can <- tmp_can[-dup_smiles, ]
+ambiguous_names <- unique(tmp_can$drug_name_orig[duplicated(tmp_can$drug_name_orig)])
 
-# which smiles string is a duplicate??? - none
-si <- which(!duplicated(siginfo_reduced$pert_id.structure))
-tmp <- siginfo_reduced[si,]
-ssi <- which(duplicated(tmp$canonical_smiles))
-ssi2 <- which(tmp$canonical_smiles %in% tmp$canonical_smiles[ssi])
-tmp_final <- tmp[ssi2, c("cmap_name", "canonical_smiles", "pert_id.structure",
-             "compound_aliases")]
-print(tmp_final[order(tmp_final$canonical_smiles),])
+pct_ambiguous <- 100 * length(ambiguous_names) /
+                 n_distinct(siginfo_reduced$drug_name_orig)
+message(sprintf("  %d compound names map to >1 structure (%.1f%%)",
+                length(ambiguous_names), pct_ambiguous))
 
-#############################################################################
-# for the final dataset, choose from the BRD-IDs again 
-# for each duplicate, find best BRD-ID
+ambiguous_table <- tmp_can[tmp_can$drug_name_orig %in% ambiguous_names,
+                           c("cmap_name", "drug_name_orig", "pert_id.structure",
+                             "compound_aliases", "canonical_smiles")]
+ambiguous_table <- ambiguous_table[order(ambiguous_table$drug_name_orig), ]
 
-# find duplicates to decide what to do:
-di <- which(duplicated(siginfo_reduced$cmap_name))
-tt <- siginfo_reduced[-di,]
-ttdupl <- which(duplicated(tt$drug_name_small))
-ttdrug <- unique(tt$drug_name_small[ttdupl])
-siginfo_reduced_tmp <- siginfo_reduced
-for (drug in ttdrug){
-  tt_tmp <- tt[tt$drug_name_small == drug,]
+# The reverse case: one structure, several BRD ids.
+uniq_struct <- siginfo_reduced[!duplicated(siginfo_reduced$pert_id.structure), ]
+shared <- uniq_struct$canonical_smiles[duplicated(uniq_struct$canonical_smiles)]
+shared_table <- uniq_struct[uniq_struct$canonical_smiles %in% shared,
+                            c("cmap_name", "canonical_smiles",
+                              "pert_id.structure", "compound_aliases")]
+shared_table <- shared_table[order(shared_table$canonical_smiles), ]
+message(sprintf("  %d BRD ids share a structure with another id",
+                nrow(shared_table)))
+
+## ---------------------------------------------------------------------------
+## 4. Give each compound name a single structure
+## ---------------------------------------------------------------------------
+## For every name that maps to several structures, adopt the structure of the
+## best-annotated BRD id, so that one name means one molecule downstream.
+## cmap_name and pert_id are left untouched.
+
+message("[5/7] resolving to one structure per compound name")
+
+dup_cmap <- which(duplicated(siginfo_reduced$cmap_name))
+tt <- if (length(dup_cmap) > 0) siginfo_reduced[-dup_cmap, ] else siginfo_reduced
+tt_drugs <- unique(tt$drug_name_small[duplicated(tt$drug_name_small)])
+
+for (drug in tt_drugs) {
+  tt_tmp <- tt[tt$drug_name_small == drug, ]
   tt_red <- retain_best_BRDIDs(tt_tmp,
-                               common_name="drug_name_orig",
-                               important_columns=c("pert_id", "drug_name_orig"),
-                               dupl_folder=getwd(),
-                               additional_ordering=NULL,
-                               writeDuplicates=FALSE)
-  winner <- which(siginfo_reduced_tmp$pert_id == tt_red$pert_id)
-  loser <- which(siginfo_reduced_tmp$pert_id %in% setdiff(tt_tmp$pert_id, tt_red$pert_id))
-  # replace the canonical smiles but keep the cmap_name-s & pert_id-s
-  new_smile <- siginfo_reduced_tmp$canonical_smiles[winner[1]]
-  siginfo_reduced_tmp$canonical_smiles[loser] <- new_smile
+                               common_name         = "drug_name_orig",
+                               important_columns   = c("pert_id", "drug_name_orig"),
+                               dupl_folder         = tempdir(),
+                               additional_ordering = NULL,
+                               writeDuplicates     = FALSE)
+  if (nrow(tt_red) > 1)
+    warning("more than one winning BRD id for '", drug,
+            "'; using the first", call. = FALSE)
+  winner_id     <- tt_red$pert_id[1]
+  winner_smiles <- siginfo_reduced$canonical_smiles[
+    siginfo_reduced$pert_id == winner_id][1]
+  losers <- siginfo_reduced$pert_id %in% setdiff(tt_tmp$pert_id, winner_id)
+  siginfo_reduced$canonical_smiles[losers] <- winner_smiles
 }
-siginfo_reduced <- siginfo_reduced_tmp
-#############################################################################
-# write smiles to file for structure based comparisons
-if (!file.exists(data_calc)) dir.create(data_calc)
-# drug sturctures
-smiles_file <- file.path(data_calc, "reduced_canonical_smiles.smiles")
-smiles_drugs2 <- siginfo_reduced[,
-                    c('canonical_smiles', 'pert_id.structure', 'drug_name_orig')]
-#di <- which(duplicated(smiles_drugs2$pert_id.structure))
-di <- which(duplicated(smiles_drugs2$drug_name_orig))
-smiles_drugs2 <- smiles_drugs2[-di,]
-write.table(smiles_drugs2, file=smiles_file, row.names = F, quote=F,
-            col.names = F, sep="\t")
 
-# also write to file for oeinput
-smiles_oeinput_file <- file.path(data_calc,
-                              "reduced_canonical_smiles_oeinput.smi")
-write.table(siginfo_reduced[-di,c('canonical_smiles','drug_name_small')],
-            file=smiles_oeinput_file ,
-            sep=" ", row.names = F, col.names = F, quote=F)
+## ---------------------------------------------------------------------------
+## 5. Structure files for the similarity calculations
+## ---------------------------------------------------------------------------
 
-# also save the reduced
-instances_file <- file.path(data_calc, "reduced_instances.rds")
-saveRDS(siginfo_reduced, file=instances_file)
+message("[6/7] writing structure files")
 
-################################################
-# table of cell types
-list_ctypes <- list()
-for (ctype in core_cells){
-  siginfo_tmp <- siginfo_reduced[siginfo_reduced$cell_iname == ctype,]
-  list_ctypes[[ctype]] <- c("num_instances" = nrow(siginfo_tmp),
-                            "num_drugs" = length(unique(siginfo_tmp$drug_name_orig)))
-}
-table_ctypes <- as.data.frame(list_ctypes)
-print("number of instances and drugs measured in each core cell line")
-print(table_ctypes)
-# A375 A549 HA1E HCC515 HT29 HEPG2 MCF7  PC3 VCAP
-# num_instances 5574 5431 4535   2543 4099  2349 8474 6697 1448
-# num_drugs     1444 1185 1320    976 1215   844 1494 1516  623
+# One row per compound.
+smiles_drugs <- siginfo_reduced[!duplicated(siginfo_reduced$drug_name_orig),
+                                c("canonical_smiles", "pert_id.structure",
+                                  "drug_name_orig", "drug_name_small")]
 
-# ###############################################################################
-# Define anti-malarial drugs based on WHO and tse2019past
-WHO <- c("Amodiaquine", "Artemether", "Lumefantrine", "Artesunate", 
-                   "Mefloquine", "Pyronaridine", "Chloroquine", "Artenimol",
-                   "Piperaquine", "Doxycycline", "Primaquine", "Quinine", 
-                   "Sulfadoxine", "Pyrimethamine", "Proguanil")
-WHO <- drug2lower(WHO)
-pastAM <- c("Artemisinin", "Artemotil", "Atovaquone",  "Halofantrine", 
-           "Hydroxychloroquine", "Mepacrine" , "Quinidine",  "Tafenoquine",
-            "cinchonidine", "cinchonine")
-pastAM <- drug2lower(pastAM)
-antimal_drugs <- sort(union(WHO, pastAM))
-# check the number of antimalarial drugs present in the database
-antimal_drugs <- antimal_drugs[which(antimal_drugs %in% 
-                                 siginfo_reduced$drug_name_small)]
+write.table(smiles_drugs[, c("canonical_smiles", "pert_id.structure", "drug_name_orig")],
+            file = file.path(DATA_CALC, "reduced_canonical_smiles.smiles"),
+            sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
 
-# write AM drugs smiles seperately to files
-am_smiles_file <- file.path(data_calc, "AMdrugs_reduced.smiles")
-ami <- match(antimal_drugs, drug2lower(smiles_drugs2$drug_name_orig))
-am_smiles_drugs2 <- smiles_drugs2[ami,]
-write.table(am_smiles_drugs2, file=am_smiles_file, row.names = F, quote=F,
-            col.names = F, sep="\t")
+# OpenEye OMEGA input.
+write.table(smiles_drugs[, c("canonical_smiles", "drug_name_small")],
+            file = file.path(DATA_CALC, "reduced_canonical_smiles_oeinput.smi"),
+            sep = " ", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+saveRDS(siginfo_reduced, file = file.path(DATA_CALC, "reduced_instances.rds"))
+
+## ---------------------------------------------------------------------------
+## 6. The antimalarial reference set
+## ---------------------------------------------------------------------------
+
+message("[7/7] matching antimalarial reference drugs")
+
+antimal_all     <- sort(unique(drug2lower(c(AM_WHO, AM_PAST))))
+antimal_present <- antimal_all[antimal_all %in% siginfo_reduced$drug_name_small]
+antimal_missing <- setdiff(antimal_all, antimal_present)
+
+message(sprintf("  %d of %d present: %s", length(antimal_present),
+                length(antimal_all), paste(antimal_present, collapse = ", ")))
+if (length(antimal_missing))
+  message("  absent after filtering: ", paste(antimal_missing, collapse = ", "))
+
+ami <- match(antimal_present, smiles_drugs$drug_name_small)
+write.table(smiles_drugs[ami, c("canonical_smiles", "pert_id.structure", "drug_name_orig")],
+            file = file.path(DATA_CALC, "AMdrugs_reduced.smiles"),
+            sep = "\t", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+## ---------------------------------------------------------------------------
+## 7. Summary tables
+## ---------------------------------------------------------------------------
+
+cell_counts <- do.call(rbind, lapply(CORE_CELLS, function(ct) {
+  s <- siginfo_reduced[siginfo_reduced$cell_iname == ct, ]
+  data.frame(cell_line = ct, signatures = nrow(s),
+             compounds = n_distinct(s$drug_name_orig))
+}))
+
+save_table(selection_counts, "table_selection_counts")
+save_table(cell_counts,      "table_signatures_per_cell_line")
+save_table(ambiguous_table,  "table_ambiguous_structures")
+
+message("\n", strrep("-", 62))
+message(sprintf("Final set: %s signatures of %s compounds",
+                format(nrow(siginfo_reduced), big.mark = ","),
+                format(n_distinct(siginfo_reduced$drug_name_orig), big.mark = ",")))
+message("Paper reports: 41,150 signatures of 1,808 compounds")
+message(strrep("-", 62))
+print(cell_counts, row.names = FALSE)
