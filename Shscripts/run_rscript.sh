@@ -47,6 +47,7 @@ if [[ ! -f "$RSCRIPT_FILE" ]]; then
 fi
 
 # If the cluster uses environment modules, load R here.
+export RENV_CONFIG_AUTOLOADER_ENABLED=FALSE
 # module load R/4.4.1
 
 echo "=================================================================="
