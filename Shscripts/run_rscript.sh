@@ -26,7 +26,6 @@
 #SBATCH --mem-per-cpu=32G         # script01 reads a 450 MB text file
 #SBATCH --time=48:00:00           # script03 walks a 33 GB HDF5 ten times
 #SBATCH -o logs/%x_%j.out
-#SBATCH -e logs/%x_%j.err
 
 # Uncomment to be emailed when the job ends or fails:
 ##SBATCH --mail-type=END,FAIL
