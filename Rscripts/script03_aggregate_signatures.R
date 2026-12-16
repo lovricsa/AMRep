@@ -8,21 +8,22 @@
 # over-expressed), take the geometric mean of each gene's ranks across the
 # signatures, then rank those means.
 #
-# Reads  : the level 5 .gctx (see GCTX_FILE in config_local.R)
+# Reads  : the level 5 .gctx (GCTX_FILE, see config_local.R)
 #          Data/CLUE/geneinfo_beta.txt
-#          Data/CLUE_calculated/reduced_instances.rds      (script01)
-#          Data/CLUE_calculated/AMdrugs_reduced.smiles     (script01)
+#          Data/CLUE_calculated/reduced_instances.rds    (script01)
+#          Data/CLUE_calculated/AMdrugs_reduced.smiles   (script01)
 # Writes : Data/CLUE_calculated/<ctype>_reduced_aggregated_drug_ranks.rds
-#          Data/CLUE_calculated/<ctype>_reduced.log
 #          Results/AMdrugs_top_bottom_genes.xlsx
 #          Results/table_gene_feature_space.csv
 #
-# HEAVY. Ten passes (all + nine cell lines) over a 33 GB HDF5 file. Expect
-# several hours. Run it under screen/tmux or nohup:
-#     nohup Rscript Rscripts/script03_aggregate_signatures.R > agg.log 2>&1 &
+# READS THE MATRIX IN BATCHES. The signatures are sorted by compound and read
+# in blocks of at most BATCH_COLS columns, so the whole job is ~20 hyperslab
+# reads rather than one per compound. All ten aggregations (the cross-cell-line
+# "all" plus the nine core cell lines) are computed from that single pass.
 #
-# Resumable: a cell type whose output file already exists is skipped. Delete
-# the .rds to force recomputation, or set FORCE_RECOMPUTE below.
+# Run under SLURM:
+#   sbatch --job-name=script03 Shscripts/run_rscript.sh \
+#          Rscripts/script03_aggregate_signatures.R
 # ---------------------------------------------------------------------------
 
 library(tibble)
@@ -33,7 +34,11 @@ source(here::here("Rscripts", "config.R"))
 source(here::here("Rscripts", "utils.R"))
 
 FORCE_RECOMPUTE <- FALSE
-PROGRESS_EVERY  <- 100L
+
+#' Columns read per hyperslab. 9,196 genes x 3,000 signatures of doubles is
+#' about 220 MB, so this is comfortable within a few GB of RAM. Raise it if
+#' memory allows and the job is still I/O bound; lower it if memory is tight.
+BATCH_COLS <- 3000L
 
 require_gctx()
 
@@ -41,7 +46,7 @@ require_gctx()
 ## 1. Which genes to aggregate over
 ## ---------------------------------------------------------------------------
 
-message("[1/4] selecting the gene space")
+message("[1/5] selecting the gene space")
 
 geneinfo <- read.table(file.path(DATA_CLUE, "geneinfo_beta.txt"),
                        sep = "\t", header = TRUE, quote = "")
@@ -53,158 +58,166 @@ print(space_counts, row.names = FALSE)
 save_table(space_counts, "table_gene_feature_space")
 
 # GENE_FEATURE_SPACE is set in config.R.
-#
-#   "best inferred"                 reproduces the published numbers
-#   c("landmark", "best inferred")  is what BING conventionally means
-#
-# The original code selected feature_space == "best inferred" only, which
-# EXCLUDES the 978 directly measured landmark genes - the most reliable
-# measurements in the dataset. Materials and Methods 3.3 says aggregation was
-# done "for BING genes", and BING normally means landmark plus best inferred.
-# Changing this changes every number downstream, so it is a deliberate switch
-# rather than a silent fix. See docs/ for the decision.
-if (!all(GENE_FEATURE_SPACE %in% geneinfo$feature_space))
-  stop("GENE_FEATURE_SPACE contains a value not present in geneinfo_beta.txt",
-       call. = FALSE)
-
-gene_rows_wanted <- geneinfo$gene_id[geneinfo$feature_space %in% GENE_FEATURE_SPACE]
-message(sprintf("  using feature_space = %s  -> %s genes",
+#   "best inferred"                 reproduces the published numbers (9,196)
+#   c("landmark", "best inferred")  is what BING conventionally means (10,174)
+# The original code used "best inferred" only, which excludes the 978 directly
+# measured landmark genes. See docs/open-questions.md.
+stopifnot(all(GENE_FEATURE_SPACE %in% geneinfo$feature_space))
+gene_ids_wanted <- geneinfo$gene_id[geneinfo$feature_space %in% GENE_FEATURE_SPACE]
+message(sprintf("  feature_space = %s  ->  %s genes",
                 paste(sQuote(GENE_FEATURE_SPACE), collapse = " + "),
-                format(length(gene_rows_wanted), big.mark = ",")))
+                format(length(gene_ids_wanted), big.mark = ",")))
 
 ## ---------------------------------------------------------------------------
 ## 2. Index the .gctx once
 ## ---------------------------------------------------------------------------
 
-message("[2/4] reading .gctx metadata")
+message("[2/5] reading .gctx metadata")
 
 col_meta <- read_gctx_meta(GCTX_FILE, dim = "column")
 row_meta <- read_gctx_meta(GCTX_FILE, dim = "row")
 
-signature_rows <- match(gene_rows_wanted, row_meta[[1]])
-if (anyNA(signature_rows)) {
-  n_missing <- sum(is.na(signature_rows))
-  warning(n_missing, " selected genes are absent from the .gctx and are dropped",
+signature_rows <- match(gene_ids_wanted, row_meta[[1]])
+keep_gene      <- !is.na(signature_rows)
+if (any(!keep_gene))
+  warning(sum(!keep_gene), " selected genes are absent from the .gctx",
           call. = FALSE)
-  signature_rows   <- signature_rows[!is.na(signature_rows)]
-  gene_rows_wanted <- gene_rows_wanted[!is.na(signature_rows)]
-}
+signature_rows  <- signature_rows[keep_gene]
+gene_ids_wanted <- gene_ids_wanted[keep_gene]
+gene_symbol     <- geneinfo$gene_symbol[match(gene_ids_wanted, geneinfo$gene_id)]
 
-# A named lookup from sig_id to column index. The original used
-# which(col_meta[,1] %in% sig_vector) inside the per-drug loop, a linear scan
-# of 720,216 entries repeated ~18,000 times. This does it once.
 col_index <- setNames(seq_len(nrow(col_meta)), col_meta[[1]])
 message(sprintf("  %s signatures x %s genes in the matrix",
                 format(nrow(col_meta), big.mark = ","),
                 format(nrow(row_meta), big.mark = ",")))
 
 ## ---------------------------------------------------------------------------
-## 3. Aggregate, per cell type
+## 3. Plan the read: signatures grouped by compound
 ## ---------------------------------------------------------------------------
 
-message("[3/4] aggregating ranked gene lists")
+out_files <- vapply(c("all", CORE_CELLS), ranks_file, character(1))
+if (all(file.exists(out_files)) && !FORCE_RECOMPUTE) {
+  message("All ten rank files already exist; set FORCE_RECOMPUTE <- TRUE to redo.")
+} else {
 
-instances <- list(all = readRDS(file.path(DATA_CALC, "reduced_instances.rds")))
-for (ct in CORE_CELLS)
-  instances[[ct]] <- instances$all[instances$all$cell_iname == ct, ]
+message("[3/5] planning the read")
 
-# Gene symbols, in the row order the matrix will come back in.
-gene_symbol <- geneinfo$gene_symbol[match(gene_rows_wanted, geneinfo$gene_id)]
+inst <- readRDS(file.path(DATA_CALC, "reduced_instances.rds"))
+sig_tbl <- unique(inst[, c("sig_id", "drug_name_small", "cell_iname")])
+sig_tbl$col <- col_index[sig_tbl$sig_id]
+missing_sig <- is.na(sig_tbl$col)
+if (any(missing_sig)) {
+  message(sprintf("  %d signatures are not in the matrix and are dropped",
+                  sum(missing_sig)))
+  sig_tbl <- sig_tbl[!missing_sig, ]
+}
 
-for (ctype in names(instances)) {
+# Sort by compound so that each compound's signatures sit together, then cut
+# into batches at compound boundaries.
+sig_tbl <- sig_tbl[order(sig_tbl$drug_name_small), ]
+drugs   <- unique(sig_tbl$drug_name_small)
+n_per   <- as.integer(table(sig_tbl$drug_name_small)[drugs])
+batch   <- cumsum(n_per) %/% BATCH_COLS            # same value = same batch
+batch_of_drug <- split(drugs, batch)
 
-  out_file <- ranks_file(ctype)
-  if (file.exists(out_file) && !FORCE_RECOMPUTE) {
-    message(sprintf("  %-7s already done, skipping (%s)", ctype, basename(out_file)))
-    next
-  }
+message(sprintf("  %s signatures of %s compounds in %d batches",
+                format(nrow(sig_tbl), big.mark = ","),
+                format(length(drugs), big.mark = ","),
+                length(batch_of_drug)))
 
-  log_file <- file.path(DATA_CALC, paste0(ctype, "_reduced.log"))
-  if (file.exists(log_file)) unlink(log_file)
+## ---------------------------------------------------------------------------
+## 4. One pass over the matrix
+## ---------------------------------------------------------------------------
+## For each compound the aggregated rank of a gene is its position in the
+## ordering of the geometric means. That is exactly rank(..., ties = "first"),
+## which the original computed as match(gene_id, names(x)[order(x)]).
 
-  drugs <- unique(instances[[ctype]]$drug_name_small)
-  message(sprintf("\n  %-7s %s compounds", ctype, format(length(drugs), big.mark = ",")))
-  t0 <- Sys.time()
+message("[4/5] aggregating")
 
-  res_drug <- list()
-  for (k in seq_along(drugs)) {
-    drug <- drugs[k]
+ctypes <- c("all", CORE_CELLS)
+res <- setNames(vector("list", length(ctypes)), ctypes)
+for (ct in ctypes) res[[ct]] <- list()
 
-    sig_vector <- unique(instances[[ctype]]$sig_id[
-      instances[[ctype]]$drug_name_small == drug])
-    cols <- col_index[sig_vector]
-    cols <- cols[!is.na(cols)]          # signatures absent from the matrix
+aggregate_block <- function(mat) {           # genes x signatures, >= 1 column
+  rankmx <- apply(-mat, 2, rank)
+  if (is.null(dim(rankmx))) rankmx <- matrix(rankmx, ncol = 1)
+  rank(exp(rowMeans(log(rankmx))), ties.method = "first")
+}
 
-    if (length(cols) == 0L) {
-      cat(drug, ": signature is missing\n", sep = "", file = log_file, append = TRUE)
-      next
+t0 <- Sys.time(); done <- 0L
+for (bi in seq_along(batch_of_drug)) {
+  bdrugs <- batch_of_drug[[bi]]
+  rows   <- sig_tbl[sig_tbl$drug_name_small %in% bdrugs, ]
+
+  # One hyperslab read for the whole batch. parse_gctx may reorder columns, so
+  # index the result by sig_id rather than trusting the order.
+  gct <- suppressMessages(
+    parse_gctx(GCTX_FILE, cid = as.integer(rows$col), rid = signature_rows))
+  mat <- gct@mat
+  rm(gct)
+
+  for (drug in bdrugs) {
+    dr <- rows[rows$drug_name_small == drug, ]
+    m  <- mat[, dr$sig_id, drop = FALSE]
+    res$all[[drug]] <- aggregate_block(m)
+    for (ct in intersect(CORE_CELLS, dr$cell_iname)) {
+      ids <- dr$sig_id[dr$cell_iname == ct]
+      res[[ct]][[drug]] <- aggregate_block(m[, ids, drop = FALSE])
     }
-
-    drug_matrix <- parse_gctx(GCTX_FILE, cid = as.integer(cols),
-                              rid = signature_rows)
-    cat(sprintf("%s: %d genes x %d signatures\n", drug,
-                nrow(drug_matrix@mat), ncol(drug_matrix@mat)),
-        file = log_file, append = TRUE)
-
-    # Rank within each signature, most over-expressed first, then take the
-    # geometric mean of each gene's ranks and rank those.
-    rankmx        <- apply(-drug_matrix@mat, 2, rank)
-    rank_geo_mean <- exp(rowMeans(log(rankmx)))
-    res_drug[[drug]] <- names(rank_geo_mean)[order(rank_geo_mean)]
-
-    if (k %% PROGRESS_EVERY == 0L) {
-      el  <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
-      message(sprintf("    %5d / %5d   %5.1f min elapsed, ~%.0f min left",
-                      k, length(drugs), el, el / k * (length(drugs) - k)))
-    }
   }
+  rm(mat); gc(verbose = FALSE)
 
-  # Assemble: one column per compound, holding each gene's aggregated rank.
-  gene_id    <- as.character(row_meta[[1]][signature_rows])
-  rank_drug  <- lapply(res_drug, function(ordered_ids) match(gene_id, ordered_ids))
-  rank_drug_df <- do.call(cbind, rank_drug)
-  rownames(rank_drug_df) <- gene_symbol
-
-  saveRDS(rank_drug_df, file = out_file)
-  message(sprintf("    -> %s  (%d genes x %d compounds, %.1f min)",
-                  basename(out_file), nrow(rank_drug_df), ncol(rank_drug_df),
-                  as.numeric(difftime(Sys.time(), t0, units = "mins"))))
+  done <- done + length(bdrugs)
+  el <- as.numeric(difftime(Sys.time(), t0, units = "mins"))
+  message(sprintf("  batch %2d/%2d  %5d/%5d compounds  %5.1f min elapsed, ~%.0f min left",
+                  bi, length(batch_of_drug), done, length(drugs), el,
+                  el / done * (length(drugs) - done)))
 }
 
 ## ---------------------------------------------------------------------------
-## 4. Top and bottom genes of the antimalarial reference drugs
+## 5. Assemble and save
 ## ---------------------------------------------------------------------------
-## These feed the CLUE online query (script08) and the enrichment analysis.
-##
-## NOTE: the original took these from `rank_drug_df` as left in memory by the
-## loop above, which is the LAST cell type processed (VCAP) rather than the
-## cross-cell-line aggregate. Loaded explicitly here.
 
-message("\n[4/4] extracting top and bottom genes for the antimalarials")
+message("[5/5] writing rank matrices")
+
+for (ct in ctypes) {
+  m <- do.call(cbind, res[[ct]])
+  rownames(m) <- gene_symbol
+  storage.mode(m) <- "integer"
+  saveRDS(m, file = ranks_file(ct))
+  message(sprintf("  %-7s %s genes x %s compounds -> %s", ct,
+                  format(nrow(m), big.mark = ","),
+                  format(ncol(m), big.mark = ","), basename(ranks_file(ct))))
+}
+
+}  # end of the recompute block
+
+## ---------------------------------------------------------------------------
+## 6. Top and bottom genes of the antimalarial reference drugs
+## ---------------------------------------------------------------------------
+## Feeds the CLUE online query and the enrichment analysis.
+## NOTE: the original took these from whatever `rank_drug_df` the loop left in
+## memory, which was the last cell type processed (VCAP), not the aggregate.
+
+message("\n[6/6] top and bottom genes for the antimalarials")
 
 rank_all <- readRDS(ranks_file("all"))
 am_drugs <- read_am_drugs()
-
-missing_am <- setdiff(am_drugs, colnames(rank_all))
-if (length(missing_am))
+absent   <- setdiff(am_drugs, colnames(rank_all))
+if (length(absent))
   warning("antimalarial(s) absent from the aggregate: ",
-          paste(missing_am, collapse = ", "), call. = FALSE)
+          paste(absent, collapse = ", "), call. = FALSE)
 am_drugs <- intersect(am_drugs, colnames(rank_all))
 
 am_top <- list(); am_bottom <- list()
 for (am in am_drugs) {
-  ranks_sorted <- sort(rank_all[, am], decreasing = FALSE)
-  am_top[[am]]    <- names(ranks_sorted)[seq_len(NUM_GENES)]
-  am_bottom[[am]] <- names(rev(ranks_sorted))[seq_len(NUM_GENES)]
+  ordered <- sort(rank_all[, am], decreasing = FALSE)
+  am_top[[am]]    <- names(ordered)[seq_len(NUM_GENES)]
+  am_bottom[[am]] <- names(rev(ordered))[seq_len(NUM_GENES)]
 }
-
 openxlsx::write.xlsx(
-  list(upregulated   = as.data.frame(am_top),
+  list(upregulated = as.data.frame(am_top),
        downregulated = as.data.frame(am_bottom)),
   file = file.path(RESFOLDER, "AMdrugs_top_bottom_genes.xlsx"))
 message(sprintf("  -> Results/AMdrugs_top_bottom_genes.xlsx (%d drugs x %d genes)",
                 length(am_drugs), NUM_GENES))
-
-message("\n", strrep("-", 62))
-message("Aggregation complete for: ", paste(names(instances), collapse = ", "))
-message(strrep("-", 62))
