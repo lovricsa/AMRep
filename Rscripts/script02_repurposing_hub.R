@@ -1,169 +1,220 @@
-# 2022.06.30. Anna Lovrics
-# filter Repurposing Hub compounds
-# modified: 2024.01.17.
+# ---------------------------------------------------------------------------
+# script02_repurposing_hub.R
+#
+# Build the mechanism-of-action gold standard used to benchmark the similarity
+# metrics (Materials and Methods 3.8).
+#
+# A pair of compounds counts as a positive if they share at least one combined
+# "MoA - protein target" annotation, e.g. "Topoisomerase inhibitor_TOP2A".
+#
+# Reads  : Data/RepurposingHub/repurposing_drugs_20200324.txt
+#          Data/CLUE_calculated/reduced_instances.rds        (script01)
+# Writes : Data/CLUE_calculated/reduced_overlap_instances.rds
+#          Data/CLUE_calculated/reduced_overlap_moa.rds
+#          Data/CLUE_calculated/moa_simil.rds
+#          Data/CLUE_calculated/moa_overlap_structures_oeinput.smi
+#          Results/table_benchmark_counts.csv
+#          Results/table_benchmark_per_cell_line.csv
+#
+# Runs locally in well under a minute.
+# Expected result: 795 benchmark compounds.
+# ---------------------------------------------------------------------------
 
-#############################################
 library(tibble)
 library(dplyr)
 library(tidyr)
-library(here) # to handle file paths
-#############################################
+library(Matrix)   # a base-recommended package; used for the pairwise step
 
-# folders
-data_phase <-  file.path("Data", "CLUE")
-data_repurpose <-  file.path("Data", "RepurposingHub")
-data_calc <- file.path("Data","CLUE_calculated")
-figfolder <- "Figures"
+source(here::here("Rscripts", "config.R"))
+source(here::here("Rscripts", "utils.R"))
 
-# utility functions
-source(here('Rscripts', 'utils.R'))
-############################
-#          part 1         #
-############################
+## ---------------------------------------------------------------------------
+## 1. Read the Drug Repurposing Hub annotation
+## ---------------------------------------------------------------------------
 
-# 1) 
-# read MoA downloaded from repurposing hub
-moa_file <- here(data_repurpose, 'repurposing_drugs_20200324.txt')
-moa <- read.table(moa_file, header=T, sep='\t', quote="", comment.char = "!")
-moa <- as_tibble(moa)
-moa <- moa[, c('pert_iname', 'moa', 'target')]
+message("[1/5] reading Drug Repurposing Hub annotation")
 
+moa_file <- file.path(DATA_REPURPOSE, "repurposing_drugs_20200324.txt")
+moa_raw  <- read.table(moa_file, header = TRUE, sep = "\t",
+                       quote = "", comment.char = "!") |> as_tibble()
+moa_raw  <- moa_raw[, c("pert_iname", "moa", "target")]
 
-# keep compounds that have info on both MOA & targets
-moa_keep <- which(moa$moa != "" & moa$target != "")
-moa_both <- moa[moa_keep,]
-
-# create a longer tibble, where there is only one moa or target in each cell
-moa_long_list <- list()
-for (ri in 1:nrow(moa_both)){
-  drug <- moa_both$pert_iname[ri]
-  # test if duplicates exist
-  di <- which(moa_both$pert_iname == drug)
-  if (length(di) != 1){
-    print (paste("oops", drug))
-    next
-  }
-  moas <- strsplit(moa_both$moa[ri], "|", fixed=T)[[1]]
-  mnum <- length(moas)
-  targets <- strsplit(moa_both$target[ri], "|", fixed=T)[[1]]
-  tnum <- length(targets)
-  moa_long_list[[drug]] <- as_tibble(cbind('pert_iname'=rep(drug, times=mnum*tnum),
-                   'moa'=rep(moas, each=tnum),
-                   'target'=rep(targets, times=mnum)))
+counts <- list(data.frame(step = "Drug Repurposing Hub compounds",
+                          compounds = nrow(moa_raw)))
+tally <- function(n, label) {
+  counts[[length(counts) + 1L]] <<- data.frame(step = label, compounds = n)
+  message(sprintf("  %-46s %6s", label, format(n, big.mark = ",")))
 }
-moa_long <- do.call(rbind, moa_long_list)
-moa_long$both <- paste(moa_long$moa, moa_long$target, sep="_")
+message(sprintf("  %-46s %6s", "Drug Repurposing Hub compounds",
+                format(nrow(moa_raw), big.mark = ",")))
 
-# keep compounds for which at least one other compound
-# with the same MoA and target exists
-keep <- c()
-for (drug in unique(moa_long$pert_iname)){
-  di <- which(moa_long$pert_iname == drug)
-  drug_both <- moa_long$both[di]
-  other_both <- unique(moa_long$both[-di])
-  if (length(intersect(drug_both, other_both))>0){
-    keep <- c(keep, drug)
-  }
+# (i) both a mechanism and a protein target must be annotated
+has_both <- moa_raw$moa != "" & moa_raw$target != "" &
+            !is.na(moa_raw$moa) & !is.na(moa_raw$target)
+moa_annotated <- moa_raw[has_both, ]
+tally(nrow(moa_annotated), "with both MoA and target annotated")
+
+## ---------------------------------------------------------------------------
+## 2. Expand to one MoA-target combination per row
+## ---------------------------------------------------------------------------
+## A compound may list several mechanisms and several targets, separated by
+## "|". Every mechanism is paired with every target, so a drug annotated with
+## 2 mechanisms and 3 targets contributes 6 combined terms.
+
+message("[2/5] expanding MoA x target combinations")
+
+# A compound appearing on more than one row cannot be expanded unambiguously.
+dup_names <- unique(moa_annotated$pert_iname[duplicated(moa_annotated$pert_iname)])
+if (length(dup_names) > 0) {
+  message(sprintf("  skipping %d compound(s) listed on more than one row: %s",
+                  length(dup_names), paste(dup_names, collapse = ", ")))
+  moa_annotated <- moa_annotated[!moa_annotated$pert_iname %in% dup_names, ]
 }
 
-moa_both <- moa_long[moa_long$pert_iname %in% keep,]
-moa_both$drug_name_small <- sapply(moa_both$pert_iname, drug2lower)
+moa_long <- moa_annotated |>
+  mutate(moa_list    = strsplit(moa,    "|", fixed = TRUE),
+         target_list = strsplit(target, "|", fixed = TRUE)) |>
+  rowwise() |>
+  # expand.grid varies its first argument fastest, so naming target first
+  # reproduces the original row order: moa1-target1, moa1-target2, ...
+  mutate(combo = list(expand.grid(target = target_list,
+                                  moa    = moa_list,
+                                  stringsAsFactors = FALSE))) |>
+  ungroup() |>
+  select(pert_iname, combo) |>
+  unnest(combo) |>
+  select(pert_iname, moa, target)
 
-############################
-#          part 2          #
-############################
-# create an overlapping dataframe
+# The combined annotation that defines the gold standard.
+moa_long$both <- paste(moa_long$moa, moa_long$target, sep = "_")
+message(sprintf("  %s compound-MoA-target rows, %s distinct combined terms",
+                format(nrow(moa_long), big.mark = ","),
+                format(n_distinct(moa_long$both), big.mark = ",")))
 
-# read in drug instances
-instances_file <- here(data_calc, "reduced_instances.rds")
-siginfo_reduced <- readRDS(file=instances_file)
+## ---------------------------------------------------------------------------
+## 3. Keep only compounds that can form a positive pair
+## ---------------------------------------------------------------------------
+## A compound whose every combined term is unique to it can never be a
+## positive, so it carries no information for the benchmark.
 
-drug_overlap <- intersect(moa_both$drug_name_small, 
-                      siginfo_reduced$drug_name_small)
-instances_overlap <- siginfo_reduced[siginfo_reduced$drug_name_small %in% drug_overlap,]
-instances_overlap_file <- file.path(data_calc, "reduced_overlap_instances.rds")
-saveRDS(instances_overlap, file=instances_overlap_file)
-moa_overlap <- moa_both[moa_both$drug_name_small %in% drug_overlap, ]
-moa_overlap_file <- file.path(data_calc, "reduced_overlap_moa.rds")
-saveRDS(moa_overlap, file=moa_overlap_file)
+message("[3/5] restricting to compounds that share an annotation")
 
-# save moa_overlap with structures
-moa_overlap_file <- file.path(data_calc,
-                              "moa_overlap_structures_oeinput.smi")
-# add smiles, but use the pre-calculated siginfo_reduced
-if (!file.exists(moa_overlap_file)){
-  dupl_structures <- which(duplicated(siginfo_reduced$drug_name_orig))
-  siginfo_structures <- siginfo_reduced[-dupl_structures, c('drug_name_orig', 
-                                        'drug_name_small', 'canonical_smiles')]
-  
-  moa_overlap_structures <- inner_join(moa_overlap, 
-                                      siginfo_structures, by="drug_name_small")
-  # remove duplicate rows, also the moa, target info are not needed
-  moa_overlap_structures <- moa_overlap_structures[,c('drug_name_orig', 
-                                           'drug_name_small', 'canonical_smiles')]
-  moa_dupl <- which(duplicated(moa_overlap_structures))
-  moa_overlap_structures <- moa_overlap_structures[-moa_dupl,]
-  
-  # write to file as smi (rocs input)
-  write.table(moa_overlap_structures[,c('canonical_smiles','drug_name_small')],
-              file=moa_overlap_file,
-              sep=" ", row.names = F, col.names = F, quote=F)
-}
+n_per_term  <- table(moa_long$both)
+shared_terms <- names(n_per_term)[n_per_term > 1]
+keep_drugs   <- unique(moa_long$pert_iname[moa_long$both %in% shared_terms])
 
-#############################################
+moa_shared <- moa_long[moa_long$pert_iname %in% keep_drugs, ]
+moa_shared$drug_name_small <- vapply(moa_shared$pert_iname, drug2lower,
+                                     character(1), USE.NAMES = FALSE)
+tally(n_distinct(moa_shared$pert_iname), "sharing >= 1 annotation with another")
 
-# create a (long) similarity tibble
-# similar if shares 'both', dissimilar if does not
-# moa_simil <- tibble('drug1'=character(), 'drug2'=character(), 
-#                      'simil'=numeric())
-# save the obtained list
-moa_file <- file.path(data_calc, "moa_simil.rds")
-if (file.exists(moa_file)){
-  moa_simil <- readRDS(file=moa_file)
-} else {
-  numrows <- length(unique(moa_overlap$drug_name_small)) * 
-    (length(unique(moa_overlap$drug_name_small))-1)/2
-  moa_simil_list <- list() 
-  list_index <- 0
-  for (d1 in 1:(length(unique(moa_overlap$drug_name_small))-1)){
-    for (d2 in (d1+1):length(unique(moa_overlap$drug_name_small))){
-      list_index <- list_index + 1
-      if (list_index %% 10000 == 0){
-        done <- paste(as.character(list_index), '/', as.character(numrows))
-        print(done)
-      } 
-      drug1 <- unique(moa_overlap$drug_name_small)[d1]
-      drug2 <- unique(moa_overlap$drug_name_small)[d2]
-      drug1_tbl <- moa_overlap[moa_overlap$drug_name_small==drug1,]
-      drug2_tbl <- moa_overlap[moa_overlap$drug_name_small==drug2,]
-      # drugs are "moa_similar" if at least one pair of moa & target are the same
-      simil <- length(intersect(drug1_tbl$both, drug2_tbl$both)) > 0
-      moa_simil_list[[list_index]] <- tibble('drug1'=drug1, 'drug2'=drug2,
-                                             'moa_simil'=as.numeric(simil))
-    }
-  }
-  moa_simil <- do.call(rbind, moa_simil_list)
-  moa_simil <- as_tibble(moa_simil) %>%
-    rowwise() %>%
-    mutate(both_drugs = paste0(sort(c(drug1, drug2)), collapse = '_'))
-  saveRDS(moa_simil, file=moa_file)
-}
+## ---------------------------------------------------------------------------
+## 4. Intersect with the compounds retained in script01
+## ---------------------------------------------------------------------------
+## NOTE: Materials and Methods 3.8 describes this as "the union of the reduced
+## Drug Repurposing Hub dataset and the selected compounds from the CLUE data".
+## It is an intersection, not a union; the manuscript wording needs correcting.
 
-###########################################
-# now check the numbers for each core cell line
-# table of cell types
-core_cells <- c('A375', 'A549', 'HA1E', 'HCC515', 'HT29', 'HEPG2',
-                'MCF7', 'PC3', 'VCAP')
-list_ctypes <- list()
-for (ctype in core_cells){
-  instances_tmp <- instances_overlap[instances_overlap$cell_iname == ctype,]
-  list_ctypes[[ctype]] <- c("num_instances" = nrow(instances_tmp),
-                            "num_drugs" = length(unique(instances_tmp$drug_name_orig)))
-}
-table_ctypes <- as.data.frame(list_ctypes)
-print("number of instances and drugs measured in each core cell line and also in connectivity hub")
-print(table_ctypes)
+message("[4/5] intersecting with the selected CMap compounds")
 
-# A375 A549 HA1E HCC515 HT29 HEPG2 MCF7  PC3 VCAP
-# num_instances 3682 3774 2978   1507 2642  1326 5834 4493  816
-# num_drugs      665  535  616    409  534   315  662  694  250
+siginfo_reduced <- readRDS(file.path(DATA_CALC, "reduced_instances.rds"))
+
+drug_overlap <- intersect(moa_shared$drug_name_small,
+                          siginfo_reduced$drug_name_small)
+instances_overlap <- siginfo_reduced[
+  siginfo_reduced$drug_name_small %in% drug_overlap, ]
+moa_overlap <- moa_shared[moa_shared$drug_name_small %in% drug_overlap, ]
+tally(length(drug_overlap), "also present among the selected CMap compounds")
+
+saveRDS(instances_overlap, file.path(DATA_CALC, "reduced_overlap_instances.rds"))
+saveRDS(moa_overlap,       file.path(DATA_CALC, "reduced_overlap_moa.rds"))
+
+# Structures of the benchmark set, as OpenEye OMEGA input.
+# GUARD: df[-integer(0), ] returns no rows, so the duplicate removals below
+# are conditional.
+struct_dup <- which(duplicated(siginfo_reduced$drug_name_orig))
+siginfo_structures <- if (length(struct_dup) > 0)
+  siginfo_reduced[-struct_dup, ] else siginfo_reduced
+siginfo_structures <- siginfo_structures[, c("drug_name_orig", "drug_name_small",
+                                             "canonical_smiles")]
+
+moa_structures <- inner_join(moa_overlap, siginfo_structures,
+                             by = "drug_name_small")
+moa_structures <- moa_structures[, c("drug_name_orig", "drug_name_small",
+                                     "canonical_smiles")]
+moa_dup <- which(duplicated(moa_structures))
+if (length(moa_dup) > 0) moa_structures <- moa_structures[-moa_dup, ]
+
+write.table(moa_structures[, c("canonical_smiles", "drug_name_small")],
+            file = file.path(DATA_CALC, "moa_overlap_structures_oeinput.smi"),
+            sep = " ", row.names = FALSE, col.names = FALSE, quote = FALSE)
+
+## ---------------------------------------------------------------------------
+## 5. The pairwise gold standard
+## ---------------------------------------------------------------------------
+## Two compounds are positives if they share at least one combined term.
+##
+## The original computed this with a nested loop that built one tibble per
+## pair, then a rowwise() mutate - roughly 315,000 iterations. The same result
+## comes from a drug-by-term incidence matrix: the (i,j) entry of its
+## tcrossprod counts the terms drugs i and j have in common, so ">0" is
+## exactly the shared-annotation test. Identical output, seconds instead of
+## many minutes.
+
+message("[5/5] building the pairwise gold standard")
+
+drugs <- unique(moa_overlap$drug_name_small)
+n     <- length(drugs)
+terms <- unique(moa_overlap$both)
+
+incidence <- sparseMatrix(
+  i    = match(moa_overlap$drug_name_small, drugs),
+  j    = match(moa_overlap$both, terms),
+  x    = 1,
+  dims = c(n, length(terms)))
+shared_any <- tcrossprod(incidence) > 0
+
+# Pair order matches the original loop: (1,2),(1,3),...,(1,n),(2,3),...
+i1 <- rep(seq_len(n - 1L), times = rev(seq_len(n - 1L)))
+i2 <- unlist(lapply(seq_len(n - 1L), function(i) seq.int(i + 1L, n)))
+
+moa_simil <- tibble(
+  drug1     = drugs[i1],
+  drug2     = drugs[i2],
+  moa_simil = as.numeric(shared_any[cbind(i1, i2)]))
+# Key used to join the similarity tables in later scripts, order-independent.
+moa_simil$both_drugs <- paste(pmin(moa_simil$drug1, moa_simil$drug2),
+                              pmax(moa_simil$drug1, moa_simil$drug2),
+                              sep = "_")
+
+saveRDS(moa_simil, file.path(DATA_CALC, "moa_simil.rds"))
+
+n_pos <- sum(moa_simil$moa_simil == 1)
+message(sprintf("  %s pairs, %s positive (%.2f%%)",
+                format(nrow(moa_simil), big.mark = ","),
+                format(n_pos, big.mark = ","),
+                100 * n_pos / nrow(moa_simil)))
+
+## ---------------------------------------------------------------------------
+## Summary tables
+## ---------------------------------------------------------------------------
+
+benchmark_counts <- do.call(rbind, counts)
+benchmark_counts$note <- c("", "", "", "benchmark set used for the ROC curves")
+
+cell_counts <- do.call(rbind, lapply(CORE_CELLS, function(ct) {
+  s <- instances_overlap[instances_overlap$cell_iname == ct, ]
+  data.frame(cell_line = ct, signatures = nrow(s),
+             compounds = n_distinct(s$drug_name_orig))
+}))
+
+save_table(benchmark_counts, "table_benchmark_counts")
+save_table(cell_counts,      "table_benchmark_per_cell_line")
+
+message("\n", strrep("-", 62))
+message(sprintf("Benchmark set: %s compounds, %s pairs",
+                format(n, big.mark = ","),
+                format(nrow(moa_simil), big.mark = ",")))
+message("Paper reports: 795 compounds")
+message(strrep("-", 62))
+print(cell_counts, row.names = FALSE)
