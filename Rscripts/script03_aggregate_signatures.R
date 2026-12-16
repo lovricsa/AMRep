@@ -17,9 +17,11 @@
 #          Results/table_gene_feature_space.csv
 #
 # READS THE MATRIX IN BATCHES. The signatures are sorted by compound and read
-# in blocks of at most BATCH_COLS columns, so the whole job is ~20 hyperslab
-# reads rather than one per compound. All ten aggregations (the cross-cell-line
-# "all" plus the nine core cell lines) are computed from that single pass.
+# in blocks of at most BATCH_COLS columns, so the whole job is ~14 hyperslab
+# reads rather than one per compound. Each read takes every gene and subsets to
+# the chosen feature space afterwards; see the note in the batch loop. All ten
+# aggregations (the cross-cell-line "all" plus the nine core cell lines) are
+# computed from that single pass.
 #
 # Run under SLURM:
 #   sbatch --job-name=script03 Shscripts/run_rscript.sh \
@@ -35,8 +37,8 @@ source(here::here("Rscripts", "utils.R"))
 
 FORCE_RECOMPUTE <- FALSE
 
-#' Columns read per hyperslab. 9,196 genes x 3,000 signatures of doubles is
-#' about 220 MB, so this is comfortable within a few GB of RAM. Raise it if
+#' Columns read per hyperslab. All 12,328 genes x 3,000 signatures of doubles
+#' is about 296 MB, so this is comfortable within a few GB of RAM. Raise it if
 #' memory allows and the job is still I/O bound; lower it if memory is tight.
 BATCH_COLS <- 3000L
 
@@ -149,11 +151,13 @@ for (bi in seq_along(batch_of_drug)) {
   bdrugs <- batch_of_drug[[bi]]
   rows   <- sig_tbl[sig_tbl$drug_name_small %in% bdrugs, ]
 
-  # One hyperslab read for the whole batch. parse_gctx may reorder columns, so
-  # index the result by sig_id rather than trusting the order.
-  gct <- suppressMessages(
-    parse_gctx(GCTX_FILE, cid = as.integer(rows$col), rid = signature_rows))
-  mat <- gct@mat
+  # One hyperslab read for the whole batch, ALL rows. Passing rid as well makes
+  # HDF5 select the cross product of scattered rows and columns, which is ~112x
+  # slower (measured: 639 s vs 5.7 s for 1,000 columns). Reading every gene and
+  # subsetting in memory costs 34 % more bytes and is vastly faster.
+  # parse_gctx may reorder columns, so index by sig_id rather than trusting order.
+  gct <- suppressMessages(parse_gctx(GCTX_FILE, cid = as.integer(rows$col)))
+  mat <- gct@mat[signature_rows, , drop = FALSE]
   rm(gct)
 
   for (drug in bdrugs) {
