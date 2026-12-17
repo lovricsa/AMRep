@@ -1,371 +1,283 @@
-# function to convert distance matrices
-convert_dist2vector <- function(distancemx){
-  distancemx[upper.tri(distancemx, diag = TRUE)] <- NA
-  distvector <- as.vector(distancemx)
-  distvector <- distvector[!is.na(distvector)]
-  return(distvector)
+# ---------------------------------------------------------------------------
+# utils.R
+#
+# Helper functions shared across the pipeline.
+#
+# Trimmed from the laptop version of utils.R, which had already dropped
+# gseaScores(), distES() and distES2() (superseded by simES + RCSM::ZhangScore).
+# Additionally removed here as unused: distmatrix2vector() (equivalent to
+# convert_dist2vector), singleconvert()/convert2M(), and the commented-out
+# shift_legend(). All of them remain in data-raw/original_scripts/utils.R if
+# a later script turns out to need them.
+#
+# write_gmt() is cmapR's, not defined here; scripts that write GMT files load
+# cmapR.
+# ---------------------------------------------------------------------------
+
+## ---------------------------------------------------------------------------
+## Names
+## ---------------------------------------------------------------------------
+
+#' Canonical lowercase compound name: lowercase, punctuation and spaces
+#' stripped. The join key used across every script.
+drug2lower <- function(drug) {
+  lower <- tolower(gsub("[^[:alnum:] ]", "", drug))
+  gsub(" ", "", lower, fixed = TRUE)
 }
 
-# quick check whether a BRD-ID corresponds to a fully known structure
+## ---------------------------------------------------------------------------
+## Rank matrices and mock log-fold changes
+## ---------------------------------------------------------------------------
+## RCSM's scoring functions expect a log-fold-change matrix. The aggregated
+## signatures are ranks, so they are mapped to a signed pseudo-LFC: genes in
+## the top or bottom third keep their distance from the centre rank, the
+## middle third is flattened to zero.
 
-# convert dose to M (we know that dose can be uM only)
-singleconvert <- function(dose, unit){
-  if (unit == 'uM'){
-    Mdose <- 10^(-6)*dose
-  } else {
-    print('check unit manually')
-    Mdose <- NULL
-  }
-  return(Mdose)
+#' Vectorised. Identical to the original element-by-element loop.
+rankvectorTomockLFC <- function(rankVector, topperc = 0.33, bottomperc = 0.33) {
+  n   <- length(rankVector)
+  sel <- rankVector <= topperc * (n + 1) |
+         rankVector >= (1 - bottomperc) * (n + 1)
+  unname(((n + 1) / 2 - rankVector) * sel)
 }
 
-convert2M <- function(inlist){
-  dose <- inlist[['dose']]
-  unit <- inlist[['unit']]
-  output <- list()
-  for (ii in 1:length(dose)){
-    output[[ii]] <- singleconvert(dose[ii], unit[ii])
-  }
-  return(unlist(output))
+#' Vectorised over the whole matrix; dimnames preserved.
+rankmatrixTomockLFC <- function(rankMatrix, topperc = 0.33, bottomperc = 0.33) {
+  n   <- nrow(rankMatrix)
+  sel <- rankMatrix <= topperc * (n + 1) |
+         rankMatrix >= (1 - bottomperc) * (n + 1)
+  out <- ((n + 1) / 2 - rankMatrix) * sel
+  storage.mode(out) <- "double"
+  dimnames(out) <- dimnames(rankMatrix)
+  out
 }
 
-# similarity of (aggregated) signatures
-simES <- function(dmx1, dmx2=NULL, num_genes=50,
-                  simfunction=RCSM::ZhangScore){
-  # input matrices: rank matrices!
-  if (is.null(dmx2)) dmx2 <- dmx1
-  if (is.null(colnames(dmx1))) stop("the drug matrix needs column names")
-  if (is.null(colnames(dmx2))) stop("the drug matrix needs column names")
-  # redifine list of drugs
-  # calculations needed twice reversing the matrices
-  calc_matrices <- list('orig' = list('dmx1'=dmx1, 'dmx2'=dmx2),
-                        'reversed'= list('dmx1'=dmx2, 'dmx2'=dmx1))
-  res_list <- list()
-  for (morder in c('orig', 'reversed')){
-    drug_matrix1 <- calc_matrices[[morder]][['dmx1']]
-    drug_matrix2 <- calc_matrices[[morder]][['dmx2']]
-    es.sim <- matrix(data=0, 
-                      nrow=dim(drug_matrix1)[2], 
-                      ncol=dim(drug_matrix2)[2])
-    for (test_drug in colnames(drug_matrix1)){
-      ri <- which(colnames(drug_matrix1) == test_drug) # row index
-      # select top and bottom genes - remember, it is rank ordered!
-      top_thr <- sort(drug_matrix1[,test_drug], decreasing = F)[num_genes]
-      bottom_thr <- sort(drug_matrix1[,test_drug], decreasing = T)[num_genes]
-      top_ind <- which(drug_matrix1[,test_drug] <= top_thr)
-      bottom_ind <- which(drug_matrix1[,test_drug] >= bottom_thr)
-      gs_up <- rownames(drug_matrix1)[top_ind]
-      gs_down <- rownames(drug_matrix1)[bottom_ind]
-      # not use GSEAweight to calculate a row from the result matrix
-      # it uses a different method to define rank matrices
-      # -> create mock log fold changes
-      # uses up and down sets in the reverse order
-      cres <- simfunction(rankmatrixTomockLFC(drug_matrix2), 
-                          gs_up, gs_down, permuteNum = 1,
-                         pAdjMethod = "BH", mcCore = 1)
-      # first column is the score
-      es.sim[ri,] <- cres[,1]
-    } # end of loop for calculating ES-based similarity
-    res_list[[morder]] <- es.sim
+## ---------------------------------------------------------------------------
+## Zhang similarity between aggregated signatures
+## ---------------------------------------------------------------------------
+
+#' Zhang similarity between the columns of two rank matrices.
+#'
+#' For each column of `dmx1` the top and bottom `num_genes` genes form an
+#' up/down query set, which is scored against every column of `dmx2`. The
+#' score is asymmetric, so it is computed both ways and averaged.
+#'
+#' Identical in result to the original, with two changes:
+#'   * `rankmatrixTomockLFC()` is computed once per direction instead of once
+#'     per column of `dmx1`. The original recomputed the same matrix on every
+#'     iteration, which dominated the runtime.
+#'   * `lfc1` / `lfc2` accept a precomputed conversion, so a caller working in
+#'     chunks converts the full matrix once rather than once per chunk.
+#'
+#' @param dmx1,dmx2 rank matrices, genes x compounds, with row and column
+#'   names. `dmx2 = NULL` scores `dmx1` against itself.
+#' @param num_genes size of the up and down query sets.
+#' @param simfunction an RCSM scoring function taking (refMatrix, up, down).
+#' @param lfc1,lfc2 optional precomputed `rankmatrixTomockLFC()` of each.
+#' @return matrix, rows named for `dmx1`'s columns, columns for `dmx2`'s.
+simES <- function(dmx1, dmx2 = NULL, num_genes = 50,
+                  simfunction = RCSM::ZhangScore,
+                  lfc1 = NULL, lfc2 = NULL) {
+
+  if (is.null(dmx2)) {
+    dmx2 <- dmx1
+    if (is.null(lfc2)) lfc2 <- lfc1
   }
-  es.sim <- (res_list[['orig']] + t(res_list[['reversed']]))/2
+  if (is.null(colnames(dmx1)) || is.null(colnames(dmx2)))
+    stop("the drug matrix needs column names")
+  if (is.null(rownames(dmx1)) || is.null(rownames(dmx2)))
+    stop("the drug matrix needs row names (gene symbols)")
+
+  if (is.null(lfc1)) lfc1 <- rankmatrixTomockLFC(dmx1)
+  if (is.null(lfc2)) lfc2 <- rankmatrixTomockLFC(dmx2)
+  stopifnot(identical(dim(lfc1), dim(dmx1)),
+            identical(dim(lfc2), dim(dmx2)))
+
+  one_direction <- function(query_ranks, ref_lfc) {
+    out <- matrix(0, nrow = ncol(query_ranks), ncol = ncol(ref_lfc),
+                  dimnames = list(colnames(query_ranks), colnames(ref_lfc)))
+    genes <- rownames(query_ranks)
+    for (ri in seq_len(ncol(query_ranks))) {
+      v <- query_ranks[, ri]
+      # rank 1 is the most over-expressed gene
+      top_thr    <- sort(v, decreasing = FALSE)[num_genes]
+      bottom_thr <- sort(v, decreasing = TRUE)[num_genes]
+      gs_up   <- genes[v <= top_thr]
+      gs_down <- genes[v >= bottom_thr]
+      cres <- simfunction(ref_lfc, gs_up, gs_down,
+                          permuteNum = 1, pAdjMethod = "BH", mcCore = 1)
+      out[ri, ] <- cres[, 1]
+    }
+    out
+  }
+
+  orig     <- one_direction(dmx1, lfc2)
+  reversed <- one_direction(dmx2, lfc1)
+
+  es.sim <- (orig + t(reversed)) / 2
   rownames(es.sim) <- colnames(dmx1)
   colnames(es.sim) <- colnames(dmx2)
-  return(es.sim)
+  es.sim
 }
 
+## ---------------------------------------------------------------------------
+## Compound annotation
+## ---------------------------------------------------------------------------
 
-# temp
-# retain_best_BRDIDs(pertinfo_phase2,
-#                    common_name="cmap_name",
-#                    important_columns=c("pert_id", "cmap_name"),
-#                    dupl_folder=getwd(),
-#                    additional_ordering=NULL,
-#                    writeDuplicates=FALSE)
-# end of temp
-
+#' Keep the best-annotated BRD id per compound name.
+#'
+#' The fifth character of a BRD id encodes how well the structure is known:
+#' K (known), A (ambiguous), U (unknown), M (mixture), preferred in that order.
+#'
+#' GUARD: the original indexed `tmp_tbl[2:nrow(tmp_tbl), ]` unconditionally.
+#' With a single surviving row that is `2:1`, i.e. rows 2 and 1, which flags
+#' the only candidate for removal.
 retain_best_BRDIDs <- function(allinfo,
-                        common_name="pert_iname",
-                        important_columns=c("pert_id", "pert_iname"),
-                        dupl_folder=getwd(),
-                        additional_ordering="pubchem_cid",
-                        writeDuplicates=FALSE){
-  # instead of the previous reduction method, select structures in the order
-  # K (fully known), A (ambiguous), and U (unknown). M (mixture) should not
-  # appear for the same compound, but if it does, flag it!
-  allinfo$str1 <- substr(allinfo$pert_id, 5,5) # str1: K, A, U or M
-  # decide which columns to use to detect duplicates
+                               common_name = "pert_iname",
+                               important_columns = c("pert_id", "pert_iname"),
+                               dupl_folder = getwd(),
+                               additional_ordering = "pubchem_cid",
+                               writeDuplicates = FALSE) {
+
+  allinfo <- as.data.frame(allinfo, stringsAsFactors = FALSE)
+  allinfo$str1 <- substr(allinfo$pert_id, 5, 5)
+
   if (important_columns[1] == "all") important_columns <- colnames(allinfo)
-  allinfo$all <- apply(allinfo[, important_columns], 1,
-                        paste , collapse = "_" )
-  # delete "total duplicates"
-  tdi <- which(duplicated(allinfo[, 'all']))
-  if (length(tdi)>0)  allinfo <- allinfo[-tdi,]
-  # now choose from the available common_name-s
-  di <- duplicated(allinfo[, common_name])
-  tmp <- tibble(str1 = c('K', 'A', 'U', 'M'))
-  omit <- c()
-  for (cname in unique(allinfo[di, common_name])){
-    ci <- which(allinfo[, common_name] == cname)
-    # this will keep the order given in tmp ('K', 'A', 'U', 'M')
-    tmp_tbl <- dplyr::left_join(tmp, tibble::as_tibble(allinfo[ci,]), 
-                                  by = c("str1" = "str1")) 
-    # delete NA columns
-    ni <- which(is.na(tmp_tbl[, common_name]))
-    if (length(ni)>0) tmp_tbl <- tmp_tbl[-ni,]
-    # if there is an additional ordering column, order accordingly
-    if (!is.null(additional_ordering)){
-      # put all rows not "-666" to the front
-      ri <- which(tmp_tbl[,additional_ordering] != "-666")
-      new_order <- c(ri, setdiff(c(1:nrow(tmp_tbl)), ri))
-      tmp_tbl <- tmp_tbl[new_order,]
+  allinfo$all <- apply(allinfo[, important_columns, drop = FALSE], 1,
+                       paste, collapse = "_")
+
+  tdi <- which(duplicated(allinfo$all))
+  if (length(tdi) > 0) allinfo <- allinfo[-tdi, ]
+
+  di   <- duplicated(allinfo[[common_name]])
+  tmp  <- tibble::tibble(str1 = c("K", "A", "U", "M"))
+  omit <- integer(0)
+
+  for (cname in unique(allinfo[[common_name]][di])) {
+    ci <- which(allinfo[[common_name]] == cname)
+
+    tmp_tbl <- dplyr::left_join(tmp, tibble::as_tibble(allinfo[ci, ]),
+                                by = c("str1" = "str1"))
+    ni <- which(is.na(tmp_tbl[[common_name]]))
+    if (length(ni) > 0) tmp_tbl <- tmp_tbl[-ni, ]
+    if (nrow(tmp_tbl) == 0) next
+
+    if (!is.null(additional_ordering) &&
+        additional_ordering %in% names(tmp_tbl)) {
+      ri <- which(tmp_tbl[[additional_ordering]] != "-666")
+      tmp_tbl <- tmp_tbl[c(ri, setdiff(seq_len(nrow(tmp_tbl)), ri)), ]
     }
-    # also flag all but the first to omit
-    ci_omit <- which(allinfo[, "all"] %in% unlist(tmp_tbl[2:dim(tmp_tbl)[1], "all"]))
-    omit <- c(omit, ci_omit)
-    # save structures for later 2D comparison calculations
-    # reduce to canonical_smiles
+
+    if (nrow(tmp_tbl) > 1) {
+      losers <- tmp_tbl$all[-1]
+      omit <- c(omit, which(allinfo$all %in% losers))
+    }
+
     si <- which(duplicated(tmp_tbl$canonical_smiles))
-    if (length(si) > 0) tmp_tbl <- tmp_tbl[-si,]
-    if (dim(tmp_tbl)[1]>1 & writeDuplicates){
-      dupl_file <- file.path(dupl_folder, paste(cname, '.smiles', sep=""))
-      dupl_smiles <- tmp_tbl[,c('canonical_smiles', 'pert_id', common_name)]
-      write.table(dupl_smiles, file=dupl_file, row.names = F, quote=F, 
-                  col.names = F, sep="\t")
+    if (length(si) > 0) tmp_tbl <- tmp_tbl[-si, ]
+    if (nrow(tmp_tbl) > 1 && writeDuplicates) {
+      utils::write.table(
+        tmp_tbl[, c("canonical_smiles", "pert_id", common_name)],
+        file = file.path(dupl_folder, paste0(cname, ".smiles")),
+        row.names = FALSE, col.names = FALSE, quote = FALSE, sep = "\t")
     }
   }
-  # return the final dataframe
-  if (length(omit) == 0){
-    return(allinfo)
-  } else {
-    return(allinfo[-omit,])
-  }
+
+  if (length(omit) == 0) allinfo else allinfo[-unique(omit), ]
 }
 
-## util functions for rocs results
-obtain_target <- function(extended_target){
-  tgl <- strsplit(extended_target, split="_")[[1]]
-  output <- paste(tgl[1:(length(tgl)-2)], collapse="_")
-  return(output)
+## ---------------------------------------------------------------------------
+## Matrices to vectors
+## ---------------------------------------------------------------------------
+
+#' Strict lower triangle of a square matrix, as a vector, in column order.
+#'
+#' NOTE: this drops every NA, not only the masked triangle, so a matrix with
+#' missing values off the diagonal yields a shorter vector than n(n-1)/2.
+#' The hit threshold in script09 is a quantile of this output, so a silently
+#' shortened vector would move it.
+convert_dist2vector <- function(distancemx) {
+  distancemx[upper.tri(distancemx, diag = TRUE)] <- NA
+  v <- as.vector(distancemx)
+  v[!is.na(v)]
 }
 
-drug2lower <- function(drug){
-  # converts the name lowercase and also removes special characters
-  lower <- tolower(gsub("[^[:alnum:] ]", "", drug))
-  lower <- gsub(" ", "", lower, fixed=T)
-  return(lower)
+## ---------------------------------------------------------------------------
+## ROCS / ScreenMD output helpers
+## ---------------------------------------------------------------------------
+
+#' Strip the trailing conformer and run suffixes from a ROCS target name.
+obtain_target <- function(extended_target) {
+  tgl <- strsplit(extended_target, split = "_")[[1]]
+  paste(tgl[seq_len(length(tgl) - 2)], collapse = "_")
 }
 
-# to convert 'Anna-type' rank matrix to 'LFC-type matrix
-rankmatrixTomockLFC <- function(rankMatrix) {
-  refLFC <- matrix(data=NA, nrow=nrow(rankMatrix), ncol=ncol(rankMatrix),
-                   dimnames = dimnames(rankMatrix))
-  for (i in 1:ncol(rankMatrix)) {
-    refLFC[,i] <- rankvectorTomockLFC(rankMatrix[,i])
-  }
-  return(refLFC)
+obtain_run_num <- function(filename, fsplit = "_", fpattern = "run") {
+  prefix <- strsplit(filename, split = fsplit, fixed = TRUE)[[1]][1]
+  gsub(fpattern, "", prefix, fixed = TRUE)
 }
 
-# rankvectorTomockLFC <- function(rankVector, topperc = 0.33,
-#                                   bottomperc = 0.33){
-#   mockLFC <- rep(NA, times=length(rankVector))
-#   for (ii in 1:length(rankVector)){
-#     if (rankVector[ii] <= topperc * length(rankVector)){
-#       mockLFC[ii] <- length(rankVector)/2 - rankVector[ii] + 1
-#     } else {
-#       if (rankVector[ii] > (1-bottomperc)* length(rankVector)){
-#         mockLFC[ii] <- -length(rankVector)/2 + rankVector[ii] - 1
-#       } else {
-#         mockLFC[ii] <- 0
-#       }
-#     }
-#   }
-#   return(mockLFC)
-# }
-
-
-rankvectorTomockLFC <- function(rankVector, topperc = 0.33,
-                                bottomperc = 0.33){
-  mockLFC <- rep(NA, times=length(rankVector))
-  for (ii in 1:length(rankVector)){
-    if (rankVector[ii] <= topperc * (length(rankVector)+1) |
-          rankVector[ii] >=  (1-bottomperc) * (length(rankVector)+1) ){
-      mockLFC[ii] <- (length(rankVector)+1)/2 - rankVector[ii]
-    } else {
-      mockLFC[ii] <- 0
-    }
-  }
-  return(mockLFC)
+remove_wart_num <- function(inname) {
+  strsplit(inname, split = "_", fixed = TRUE)[[1]][1]
 }
 
-distmatrix2vector <- function(distmatrix){
-  keep <- lower.tri(distmatrix, diag = FALSE)
-  return(unlist(distmatrix[keep]))
-}
-
-#https://stackoverflow.com/questions/12193779/how-to-write-trycatch-in-r
+#' Read one ROCS report file.
+#'
+#' GUARD: the original read `file.path(opt$infolder, frfile)` -- two globals
+#' that were not its arguments, so it ignored `fpath` entirely and depended on
+#' whatever the calling script happened to have in scope. It now reads the
+#' path it is given.
 readROCSoutput <- function(fpath) {
-  out <- tryCatch(
-    {
-      # Just to highlight: if you want to use more than one 
-      # R expression in the "try" part then you'll have to 
-      # use curly brackets.
-      # 'tryCatch()' will return the last evaluated expression 
-      # in case the "try" part was completed successfully
-      # message("This is the 'try' part")
-      header <- scan(fpath, what=character(),
-                     sep="\t", nlines=1, quiet = TRUE)
-      # ryCatch returns the value associated to executing expr unless there's an error or a warning
-      tmp <- read.table(file.path(opt$infolder, frfile), sep="\t", 
-                        row.names=NULL, comment.char="",
-                        header=F, skip=1)
-      indata <- as_tibble(tmp[,c(1,2,4)])
-      colnames(indata) <- header[c(1,2,4)]
-      return(indata)
-      # You don't need to state the return value via `return()` as code 
-      # in the "try" part is not wrapped inside a function (unlike that
-      # for the condition handlers for warnings and error below)
-    },
-    error=function(cond) {
-      message("No lines in file")
-      message("Here's the original error message:")
-      message(cond)
-      # Choose a return value in case of error
-      return(NULL)
-    },
-    warning=function(cond) {
-      message("reading the file caused a warning")
-      message("Here's the original warning message:")
-      message(cond)
-      # Choose a return value in case of warning
-      return(NULL)
-    },
-    finally={
-      # NOTE:
-      # Here goes everything that should be executed at the end,
-      # regardless of success or error.
-      # If you want more than one expression to be executed, then you 
-      # need to wrap them in curly brackets ({...}); otherwise you could
-      # just have written 'finally=<expression>' 
-      # message(paste("Processed URL:", url))
-      # message("Some other message at the end")
-    }
-  )    
-  return(out)
+  tryCatch({
+    header <- scan(fpath, what = character(), sep = "\t", nlines = 1,
+                   quiet = TRUE)
+    tmp <- utils::read.table(fpath, sep = "\t", row.names = NULL,
+                             comment.char = "", header = FALSE, skip = 1)
+    indata <- tibble::as_tibble(tmp[, c(1, 2, 4)])
+    colnames(indata) <- header[c(1, 2, 4)]
+    indata
+  },
+  error = function(cond) {
+    message("could not read ", fpath, ": ", conditionMessage(cond)); NULL
+  },
+  warning = function(cond) {
+    message("warning reading ", fpath, ": ", conditionMessage(cond)); NULL
+  })
 }
 
-# specifically for ROCS runs
-#########################################
-obtain_run_num <- function(filename, fsplit="_", fpattern="run"){
-  file_prefix <- strsplit(filename, split=fsplit, fixed=T)[[1]][1] 
-  run_num <- gsub(fpattern, "", file_prefix, fixed=T)
-  return(run_num)
-}
-remove_wart_num <- function(inname){
-  inname_short <- strsplit(inname, split="_", fixed=T)[[1]][1] 
-  return(inname_short)
+select_intersection <- function(intible, inmolecules, colname) {
+  intible[intible[[colname]] %in% inmolecules, ]
 }
 
-#########################################
-select_intersection <- function(intible, inmolecules, colname){
-  outtible <- intible[which(intible[,colname,drop=T] %in% inmolecules),]
-  return(outtible)
+## ---------------------------------------------------------------------------
+## Reshaping for the hit heatmaps
+## ---------------------------------------------------------------------------
+
+#' Long pairwise similarity table -> antimalarials x hits wide tibble.
+#'
+#' GUARD: the original pivoted the filtered table as it stood. The tables it
+#' is called with (cfp_simil, rocs_simil) also carry a `both_drugs` column,
+#' and pivot_wider() treats every column it is not told about as an
+#' identifier, so `both_drugs` became one and the result had a row per pair
+#' instead of a row per antimalarial, mostly NA. Only the three columns the
+#' pivot needs are kept.
+obtain_heat_tibble <- function(simil_tibble, am_drugs, hit_drugs,
+                               simil_name = "CFP") {
+  stopifnot(all(c("drug1", "drug2", simil_name) %in% names(simil_tibble)))
+  simil_tibble <- simil_tibble[, c("drug1", "drug2", simil_name)]
+
+  trans <- simil_tibble
+  trans$drug1 <- simil_tibble$drug2
+  trans$drug2 <- simil_tibble$drug1
+  long <- dplyr::bind_rows(simil_tibble, trans)
+  long <- long[!duplicated(long[, c("drug1", "drug2")]), ]
+
+  filtered <- long[long$drug1 %in% am_drugs & long$drug2 %in% hit_drugs, ]
+  wide <- tidyr::pivot_wider(filtered, names_from = "drug2",
+                             values_from = dplyr::all_of(simil_name))
+  names(wide)[names(wide) == "drug1"] <- "am_drug"
+
+  list(heat_tibble = wide,
+       missing_hit = hit_drugs[!hit_drugs %in% colnames(wide)],
+       missing_am  = am_drugs[!am_drugs %in% wide$am_drug])
 }
-
-# #########################################
-# # from https://stackoverflow.com/questions/54438495/shift-legend-into-empty-facets-of-a-faceted-plot-in-ggplot2
-# library(gtable)
-# library(cowplot)
-# 
-# shift_legend <- function(p){
-#   
-#   # check if p is a valid object
-#   if(!"gtable" %in% class(p)){
-#     if("ggplot" %in% class(p)){
-#       gp <- ggplotGrob(p) # convert to grob
-#     } else {
-#       message("This is neither a ggplot object nor a grob generated from ggplotGrob. Returning original plot.")
-#       return(p)
-#     }
-#   } else {
-#     gp <- p
-#   }
-#   
-#   # check for unfilled facet panels
-#   facet.panels <- grep("^panel", gp[["layout"]][["name"]])
-#   empty.facet.panels <- sapply(facet.panels, function(i) "zeroGrob" %in% class(gp[["grobs"]][[i]]))
-#   empty.facet.panels <- facet.panels[empty.facet.panels]
-#   if(length(empty.facet.panels) == 0){
-#     message("There are no unfilled facet panels to shift legend into. Returning original plot.")
-#     return(p)
-#   }
-#   
-#   # establish extent of unfilled facet panels (including any axis cells in between)
-#   empty.facet.panels <- gp[["layout"]][empty.facet.panels, ]
-#   empty.facet.panels <- list(min(empty.facet.panels[["t"]]), min(empty.facet.panels[["l"]]),
-#                              max(empty.facet.panels[["b"]]), max(empty.facet.panels[["r"]]))
-#   names(empty.facet.panels) <- c("t", "l", "b", "r")
-#   
-#   # extract legend & copy over to location of unfilled facet panels
-#   guide.grob <- which(gp[["layout"]][["name"]] == "guide-box")
-#   if(length(guide.grob) == 0){
-#     message("There is no legend present. Returning original plot.")
-#     return(p)
-#   }
-#   gp <- gtable_add_grob(x = gp,
-#                         grobs = gp[["grobs"]][[guide.grob]],
-#                         t = empty.facet.panels[["t"]],
-#                         l = empty.facet.panels[["l"]],
-#                         b = empty.facet.panels[["b"]],
-#                         r = empty.facet.panels[["r"]],
-#                         name = "new-guide-box")
-#   
-#   # squash the original guide box's row / column (whichever applicable)
-#   # & empty its cell
-#   guide.grob <- gp[["layout"]][guide.grob, ]
-#   if(guide.grob[["l"]] == guide.grob[["r"]]){
-#     gp <- gtable_squash_cols(gp, cols = guide.grob[["l"]])
-#   }
-#   if(guide.grob[["t"]] == guide.grob[["b"]]){
-#     gp <- gtable_squash_rows(gp, rows = guide.grob[["t"]])
-#   }
-#   gp <- gtable_remove_grobs(gp, "guide-box")
-#   
-#   return(gp)
-# }
-
-obtain_heat_tibble <- function(simil_tibble,
-                              am_drugs,
-                              hit_drugs,
-                              simil_name = "CFP"){
-  # Ensure both directions are covered (drug1 vs drug2)
-  cfp_trans <-  mutate(simil_tibble, drug_tmp = drug1, drug1 = drug2,  
-                       drug2 = drug_tmp) %>% 
-    select(-drug_tmp)
-  cfp_long <- bind_rows(simil_tibble, cfp_trans)
-  
-  # Filter only rows where the "row drug" is in am_drugs 
-  # and the "column drug" is in hit_drugs
-  cfp_filtered <- cfp_long %>%
-    filter(drug1 %in% am_drugs,
-           drug2 %in% hit_drugs)
-  
-  
-  # Pivot to wide format
-  cfp_wide <- cfp_filtered %>%
-    pivot_wider(
-      names_from = drug2,
-      values_from = !!sym(simil_name),
-      names_prefix = ""
-    ) %>%
-    rename(am_drug = drug1)
-  
-  # report missing drugs
-  missing_hit <- hit_drugs[(!hit_drugs %in% colnames(cfp_wide))]
-  missing_am <- am_drugs[(!am_drugs %in% cfp_wide$am_drug)]
-  
-  return(list("heat_tibble"=cfp_wide,
-              "missing_hit"=missing_hit,
-               "missing_am"=missing_am))
-}
-
