@@ -222,6 +222,6 @@ for (am in am_drugs) {
 openxlsx::write.xlsx(
   list(upregulated = as.data.frame(am_top),
        downregulated = as.data.frame(am_bottom)),
-  file = file.path(RESFOLDER, "AMdrugs_top_bottom_genes.xlsx"))
+  file = file.path(RESFOLDER, paste0("AMdrugs_top_bottom_genes", gene_space_tag(), ".xlsx"))
 message(sprintf("  -> Results/AMdrugs_top_bottom_genes.xlsx (%d drugs x %d genes)",
                 length(am_drugs), NUM_GENES))

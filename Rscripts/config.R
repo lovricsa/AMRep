@@ -55,7 +55,8 @@ MIN_SIGS_PER_DRUG <- 5
 #'   "best inferred"            reproduces the published numbers
 #'   c("landmark","best inferred")  is what BING conventionally means
 #' See the note in script03. Changing this changes every downstream number.
-GENE_FEATURE_SPACE <- "best inferred"
+# GENE_FEATURE_SPACE <- "best inferred"
+GENE_FEATURE_SPACE <- c("landmark", "best inferred")
 
 #' Zhang similarity uses the top and bottom NUM_GENES of each ranked list.
 NUM_GENES <- 150
@@ -84,13 +85,24 @@ AM_PAST <- c("Artemisinin", "Artemotil", "Atovaquone", "Halofantrine",
 
 ## ---- small helpers --------------------------------------------------------
 
-#' Path to the aggregated rank file for one cell type (or "all").
-ranks_file <- function(ctype)
-  file.path(DATA_CALC, paste0(ctype, "_reduced_aggregated_drug_ranks.rds"))
+#' Short tag identifying the gene space, appended to every file whose
+#' contents depend on it. The published feature space gets an empty tag, so
+#' the existing file names are unchanged and nothing has to be recomputed.
+gene_space_tag <- function(space = GENE_FEATURE_SPACE) {
+  key <- paste(sort(space), collapse = "+")
+  switch(key,
+         "best inferred"          = "",        #  9,196 genes only
+         "best inferred+landmark" = "_bing",   # 10,174 genes, BING proper
+         paste0("_", gsub("[^a-z]", "", key)))
+}
 
-#' Path to the Zhang similarity file for one cell type (or "all").
-simil_file <- function(ctype)
-  file.path(DATA_CALC, paste0(ctype, "_reduced_aggregated_drug_simil.rds"))
+ranks_file <- function(ct)
+  file.path(DATA_CALC, sprintf("%s_reduced_aggregated_drug_ranks%s.rds",
+                               ct, gene_space_tag()))
+
+simil_file <- function(ct)
+  file.path(DATA_CALC, sprintf("%s_reduced_aggregated_drug_simil%s.rds",
+                               ct, gene_space_tag()))
 
 #' Read the antimalarial reference drugs written by script01.
 read_am_drugs <- function() {
