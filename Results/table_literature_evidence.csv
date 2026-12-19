@@ -1,0 +1,7 @@
+"grade","n","fill"
+"*In vivo* or clinical",6,"#C4452F"
+"*In vitro* growth",6,"#3C6E9F"
+"Parasite target only",3,"#7CA3C4"
+"Close analogue only",1,"#B3C8DA"
+"No evidence found",5,"#C9C9C9"
+"No PubMed record",13,"#C9C9C9"
