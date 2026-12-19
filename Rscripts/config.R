@@ -51,12 +51,18 @@ CORE_CELLS <- c("A375", "A549", "HA1E", "HCC515", "HT29",
 TAS_THRESHOLD     <- 0.2   # retained if tas >= TAS_THRESHOLD
 MIN_SIGS_PER_DRUG <- 5
 
-#' Which gene set the aggregation uses.
-#'   "best inferred"            reproduces the published numbers
-#'   c("landmark","best inferred")  is what BING conventionally means
-#' See the note in script03. Changing this changes every downstream number.
-# GENE_FEATURE_SPACE <- "best inferred"
-GENE_FEATURE_SPACE <- c("landmark", "best inferred")
+## Gene feature space for the aggregation (Materials and Methods 3.3).
+##   "best inferred"                  9,196 genes, reproduces the published
+##                                    numbers. This is BING minus the 978
+##                                    directly measured landmark genes.
+##   c("landmark", "best inferred")  10,174 genes, BING as conventionally
+##                                    defined.
+## Override for a sensitivity run without editing this file:
+##   sbatch --export=ALL,AMREP_GENE_SPACE="landmark,best inferred" ...
+GENE_FEATURE_SPACE <- {
+  env <- Sys.getenv("AMREP_GENE_SPACE")
+  if (nzchar(env)) trimws(strsplit(env, ",")[[1]]) else "best inferred"
+}
 
 #' Zhang similarity uses the top and bottom NUM_GENES of each ranked list.
 NUM_GENES <- 150
