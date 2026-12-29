@@ -207,6 +207,7 @@ if (in_array) {
   print(simil_dims, row.names = FALSE)
 } else {
   message("[3/3] writing summary")
-  save_table(simil_dims, "table_similarity_dimensions")
+  # save_table(simil_dims, "table_similarity_dimensions")
+  save_table(simil_dims, paste0("table_similarity_dimensions", tag))
   print(simil_dims, row.names = FALSE)
 }
