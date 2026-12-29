@@ -41,6 +41,9 @@ source(here::here("Rscripts", "config.R"))
 source(here::here("Rscripts", "utils.R"))
 
 FORCE_RECOMPUTE <- FALSE
+# Gene-space suffix for every file this script writes: "" for the published
+# feature space, "_bing" and "_landmark" for the sensitivity runs.
+tag <- gene_space_tag()
 
 # This is simES()'s default; naming it makes the choice explicit and is what
 # wfpaper_final09_cellular_context.R passed by hand.
