@@ -63,6 +63,8 @@ overlap_drugs <- unique(instances_overlap$drug_name_small)
 message(sprintf("  %d benchmark compounds, %d antimalarial references",
                 length(overlap_drugs), length(am_drugs)))
 message(sprintf("  top/bottom genes per signature: %d", NUM_GENES))
+message(sprintf("  gene feature space: %s -> tag '%s'",
+                paste(GENE_FEATURE_SPACE, collapse = " + "), tag))
 
 ## ---------------------------------------------------------------------------
 ## 2. Chunked similarity
@@ -165,6 +167,9 @@ for (ct in ctypes) {
   }
 
   ranks <- readRDS(rfile)
+  message(sprintf("  %-7s %s genes from %s", ct,
+                  format(nrow(ranks), big.mark = ","), basename(rfile)))
+  
   cn <- colnames(ranks)
 
   # Union of the benchmark compounds and the antimalarials, in matrix order.
