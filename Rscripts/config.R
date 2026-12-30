@@ -102,13 +102,14 @@ gene_space_tag <- function(space = GENE_FEATURE_SPACE) {
          paste0("_", gsub("[^a-z]", "", key)))
 }
 
-ranks_file <- function(ct)
+ranks_file <- function(ct, space = GENE_FEATURE_SPACE)
   file.path(DATA_CALC, sprintf("%s_reduced_aggregated_drug_ranks%s.rds",
-                               ct, gene_space_tag()))
+                               ct, gene_space_tag(space)))
 
-simil_file <- function(ct)
+simil_file <- function(ct, space = GENE_FEATURE_SPACE)
   file.path(DATA_CALC, sprintf("%s_reduced_aggregated_drug_simil%s.rds",
-                               ct, gene_space_tag()))
+                               ct, gene_space_tag(space)))
+
 
 #' Read the antimalarial reference drugs written by script01.
 read_am_drugs <- function() {
