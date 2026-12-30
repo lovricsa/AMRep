@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# script09_hit_selection.R cf final06 R script
+# script05_hit_selection.R cf final06 R script
 #
 # Select the putative antimalarial hits from the aggregated Zhang similarities
 # (Materials and Methods 3.5).
