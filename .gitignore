@@ -39,3 +39,6 @@ Rscripts/config_local.R
 .env
 *apikey*
 *_secret*
+
+# personal working notes, not part of the repository
+notes/
